@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "techpulse-collector"
+version = "0.2.0"
+description = "TechPulse: HN x GitHub collector (Python side, writes the shared SQLite database)"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27,<0.29",
+    "beautifulsoup4>=4.12,<5",
+    "SQLAlchemy>=2.0,<2.1",
+    "alembic>=1.13,<2",
+    "filelock>=4.3.3,<5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

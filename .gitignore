@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# 虚拟环境与依赖（依赖装入项目环境，但不进交付）
+.venv/
+node_modules/
+
+# 运行数据与库文件（运行库不进交付）
+var/
+*.db
+*.db-wal
+*.db-shm
+*.lock
+
+# 构建产物
+frontend/dist/
+server/bin/
+
+# 本地凭据与环境
+.env
+
+# 日志与临时文件
+*.log
+
+# Local agent notes
+/.workbuddy/

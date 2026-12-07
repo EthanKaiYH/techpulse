@@ -1,0 +1,275 @@
+"""Read the verified RSS, JSON, GitHub REST and local HN sources."""
+
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from urllib.parse import quote, urljoin
+from xml.etree import ElementTree as ET
+
+from httpx import ConnectError, HTTPStatusError, TimeoutException
+from sqlalchemy import select
+
+from ..models import HnStory
+from .events import Candidate, public_url, relevant, text_only
+
+RSS = (
+    ("openai-news", "https://openai.com/news/rss.xml", "openai"),
+    ("deepmind", "https://deepmind.google/blog/rss.xml", "google"),
+    ("google-ai", "https://blog.google/technology/ai/rss/", "google"),
+    ("github-changelog", "https://github.blog/changelog/feed/", "github"),
+    ("qbitai", "https://www.qbitai.com/feed", None),
+    ("hnrss", "https://hnrss.org/newest?q=LLM+OR+GPT+OR+Claude&points=30", None),
+)
+REPOS = {
+    "anthropics/claude-code": "anthropic",
+    "openai/openai-agents-python": "openai",
+    "vercel/ai": "vercel",
+    "ollama/ollama": "ollama",
+    "microsoft/vscode": "microsoft",
+    "langchain-ai/langchain": "langchain",
+}
+HF_ROOT = "https://hf-mirror.com"
+HF_VENDORS = {
+    "qwen", "deepseek-ai", "zai-org", "meta-llama", "mistralai", "google",
+    "microsoft", "nvidia", "openai", "moonshotai",
+}
+
+
+def timestamp(value) -> int | None:
+    if type(value) is int:
+        return value if 0 <= value <= 253402300799 else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        try:
+            stamp = datetime.fromisoformat(value.strip())
+        except ValueError:
+            stamp = parsedate_to_datetime(value)
+        return int(stamp.timestamp()) if stamp.tzinfo else None
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def parse_feed(content: bytes, source: str, base: str, vendor: str | None) -> list[Candidate]:
+    root = ET.fromstring(content)
+    if root.tag.rsplit("}", 1)[-1] not in {"rss", "feed", "RDF"}:
+        raise ValueError("无效订阅源")
+    nodes = root.findall(".//{*}item") + root.findall("./{*}entry")
+    result = []
+    for node in nodes:
+        def field(*names: str) -> str:
+            for name in names:
+                child = node.find(f"{{*}}{name}")
+                if child is not None:
+                    return "".join(child.itertext())
+            return ""
+
+        title = text_only(field("title"))
+        body = text_only(field("encoded", "content", "summary", "description"))
+        links = [link for link in node.findall("{*}link") if link.get("rel") in (None, "alternate")]
+        link = (links[0].get("href") or links[0].text or "").strip() if links else ""
+        url = public_url(urljoin(base, link)) if link else None
+        if not url or not title:
+            continue
+        kind = None
+        if source == "github-changelog":
+            if "copilot" not in (title + " " + body).casefold():
+                continue
+            kind = "tool_update"
+        elif not relevant(title + " " + body) and source in {"qbitai", "hnrss"}:
+            continue
+        published = field("pubDate", "published", "updated", "date")
+        result.append(Candidate("rss:" + source, url, title, body, timestamp(published),
+                                vendor=vendor, kind=kind, raw={"published": published, "title": title, "body": body}))
+    return result
+
+
+def local_stories(session, start: int, stop: int) -> list[Candidate]:
+    rows = session.scalars(select(HnStory).where(
+        HnStory.visible == 1, HnStory.posted_at >= start, HnStory.posted_at < stop,
+    ).order_by(HnStory.first_collected_at, HnStory.id))
+    return [
+        Candidate("local:hn_story", url, row.title, row.text_plain or "", row.posted_at,
+                  first_seen_at=row.first_collected_at, raw={"hn_id": row.id})
+        for row in rows if relevant(row.title + " " + (row.text_plain or ""))
+        if (url := public_url(row.url or row.hn_url) or public_url(row.hn_url))
+    ]
+
+
+class Sources:
+    def __init__(self, client, settings, clock, sleep, start: int, stop: int):
+        self.client = client
+        self.settings = settings
+        self.clock = clock
+        self.sleep = sleep
+        self.start = start
+        self.stop = stop
+        self.candidates: list[Candidate] = []
+        self.ok = 0
+        self.failed: dict[str, str] = {}
+        self.http_errors: dict[str, int] = {}
+        self.candidate_counts: dict[str, int] = {}
+        self.skipped: dict[str, str] = {}
+        self.github_requests = 0
+        self.hf_requests = 0
+        self.hf_throttled = False
+        self.hf_details: dict[str, dict] = {}
+
+    def get(self, url: str, **kwargs):
+        response = self.client.get(url, **kwargs)
+        response.raise_for_status()
+        return response
+
+    def record_failure(self, name: str, exc: Exception) -> None:
+        self.failed[name] = type(exc).__name__
+        if isinstance(exc, HTTPStatusError):
+            self.http_errors[name] = exc.response.status_code
+
+    def fetch(self, name, load):
+        try:
+            batch = load()
+        except Exception as exc:
+            self.record_failure(name, exc)
+            return
+        seen = int(self.clock())
+        for item in batch:
+            item.first_seen_at = item.first_seen_at or seen
+            self.candidates.append(item)
+        self.candidate_counts[name] = len(batch)
+        self.ok += 1
+
+    def rss(self, source: str, url: str, vendor: str | None) -> list[Candidate]:
+        try:
+            response = self.get(url)
+        except (ConnectError, TimeoutException, HTTPStatusError) as exc:
+            if source != "hnrss":
+                raise
+            if isinstance(exc, HTTPStatusError) and exc.response.status_code not in (502, 503, 504):
+                raise
+            self.sleep(1)
+            response = self.get(url)
+        return parse_feed(response.content, source, url, vendor)
+
+    def in_range(self, stamp):
+        return stamp is not None and self.start <= stamp < self.stop + 86400
+
+    def github(self, repo, vendor):
+        output = []
+        for page in range(1, 4):
+            if self.github_requests >= self.settings.digest_github_budget:
+                self.skipped[repo] = "budget"
+                break
+            self.github_requests += 1
+            response = self.get(
+                "https://api.github.com/repos/" + repo + "/releases",
+                headers={
+                    "Authorization": f"Bearer {self.settings.github_token}",
+                    "Accept": "application/vnd.github+json",
+                },
+                params={"per_page": 30, "page": page},
+                follow_redirects=False,
+            )
+            rows = response.json()
+            if not isinstance(rows, list):
+                raise ValueError("无效 release 列表")
+            for row in rows:
+                stamp = timestamp(row.get("published_at"))
+                url = public_url(row.get("html_url") or "")
+                title = row.get("name") or row.get("tag_name")
+                if row.get("draft") or row.get("prerelease") or not self.in_range(stamp) or not url or not title:
+                    continue
+                output.append(Candidate("github:" + repo, url, f"{repo.split('/')[-1]} · {title}",
+                                        row.get("body") or "", stamp, vendor=vendor, kind="tool_update", raw=row))
+            if not rows or "next" not in response.links:
+                break
+        return output
+
+    def openrouter(self):
+        rows = self.get("https://openrouter.ai/api/v1/models").json()["data"]
+        if not isinstance(rows, list):
+            raise ValueError("无效模型列表")
+        output = []
+        for row in rows:
+            stamp = timestamp(row.get("created"))
+            identifier = row.get("id") or ""
+            vendor, sep, slug = identifier.partition("/")
+            if not self.in_range(stamp) or not sep or not vendor or not slug:
+                continue
+            name = row.get("name") or slug
+            if ": " in name:
+                name = name.split(": ", 1)[1]
+            facts = {
+                "context_length": row.get("context_length"), "pricing": row.get("pricing"),
+                "architecture": row.get("architecture"),
+            }
+            output.append(Candidate("api:openrouter", "https://openrouter.ai/" + quote(identifier, safe="/:"),
+                                    name, f"{row.get('description') or ''}\n{facts}", stamp,
+                                    vendor=vendor, model=name, kind="model_data", raw=row))
+        return output
+
+    def hf_get(self, path, **kwargs):
+        if self.hf_requests >= 10 or self.hf_throttled:
+            raise ValueError("HF 请求预算耗尽")
+        if self.hf_requests:
+            self.sleep(2)
+        self.hf_requests += 1
+        try:
+            return self.get(HF_ROOT + path, **kwargs).json()
+        except Exception as exc:
+            self.hf_throttled = getattr(getattr(exc, "response", None), "status_code", None) == 429
+            raise
+
+    def hf_models(self):
+        rows = self.hf_get("/api/models", params={"sort": "createdAt", "direction": -1, "limit": 100})
+        if not isinstance(rows, list):
+            raise ValueError("无效 HF 模型列表")
+        output = []
+        for row in rows:
+            identifier = row.get("id") or ""
+            vendor, sep, model = identifier.partition("/")
+            stamp = timestamp(row.get("createdAt"))
+            if sep and model and vendor.casefold() in HF_VENDORS and self.in_range(stamp):
+                output.append(Candidate("api:hf-mirror", HF_ROOT + "/" + quote(identifier, safe="/"),
+                                        model, published_at=stamp, vendor=vendor, model=model,
+                                        kind="model_release", raw=row))
+        return output
+
+    def enrich_hf(self):
+        candidates = sorted(self.candidates, key=lambda item: (item.published_at or 0) >= self.stop)
+        for item in candidates:
+            identifier = item.raw.get("hugging_face_id") if item.source == "api:openrouter" else None
+            if item.source == "api:hf-mirror":
+                identifier = item.raw.get("id")
+            if not isinstance(identifier, str) or "/" not in identifier:
+                continue
+            if identifier not in self.hf_details:
+                if self.hf_requests >= 10 or self.hf_throttled:
+                    break
+                try:
+                    detail = self.hf_get("/api/models/" + quote(identifier, safe="/"))
+                    self.hf_details[identifier] = {
+                        "parameters": (detail.get("safetensors") or {}).get("total"),
+                        "license": [tag[8:] for tag in detail.get("tags", []) if tag.startswith("license:")],
+                    }
+                except Exception as exc:
+                    self.record_failure("hf-detail:" + identifier, exc)
+                    self.hf_details[identifier] = {}
+                else:
+                    self.ok += 1
+            facts = self.hf_details[identifier]
+            item.raw = {**item.raw, "hf_details": facts}
+
+    def collect(self, session):
+        self.fetch("local:hn_story", lambda: local_stories(session, self.start, self.stop + 86400))
+        session.rollback()  # Close the local read transaction before the network work.
+        for source, url, vendor in RSS:
+            self.fetch(source, lambda: self.rss(source, url, vendor))
+        self.fetch("openrouter", self.openrouter)
+        self.fetch("hf-mirror", self.hf_models)
+        for repo, vendor in REPOS.items():
+            if not self.settings.github_token:
+                self.skipped[repo] = "missing_token"
+            elif self.github_requests >= self.settings.digest_github_budget:
+                self.skipped[repo] = "budget"
+            else:
+                self.fetch(repo, lambda: self.github(repo, vendor))
+        self.enrich_hf()
