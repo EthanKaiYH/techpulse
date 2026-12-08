@@ -28,13 +28,15 @@ EDITION_SECTIONS = {**SECTIONS, "agent_delivery": "Agent 落地"}
 SOURCE_NAMES = {
     "local:hn_story": "HN 本地库",
     "hnrss": "HN RSS",
+    "hn-algolia": "HN Algolia",
     "openrouter": "OpenRouter",
     "hf-mirror": "Hugging Face 镜像",
     "openai-news": "OpenAI News",
     "deepmind": "Google DeepMind",
     "google-ai": "Google AI",
     "github-changelog": "GitHub Changelog",
-    "qbitai": "量子位",
+    "leiphone-ai": "雷峰网人工智能",
+    "geekpark": "极客公园",
 }
 
 
@@ -68,7 +70,11 @@ def source_warning(sources: Sources) -> str:
         labels[f"{name}（{reason}）"] = None
     if not labels:
         return ""
-    return f"本期部分来源未能完整获取：{'、'.join(labels)}。内容可能不完整。"
+    warning = f"本期部分来源未能完整获取：{'、'.join(labels)}。内容可能不完整。"
+    if "hn-algolia" in sources.candidate_counts:
+        count = sources.candidate_counts["hn-algolia"]
+        warning += f"HN RSS 已改由 Algolia 补采，去重后新增 {count} 条候选。"
+    return warning
 
 
 def render(issue_date: date, events: list[AIEvent], warning: str = "") -> tuple[str, str]:
@@ -233,6 +239,8 @@ def assemble(settings, factory, issue_date, run_id, clock, sleep, client) -> int
     notes = {"sources_failed": sources.failed, "sources_skipped": sources.skipped,
              "source_http_status": sources.http_errors, "source_candidate_counts": sources.candidate_counts,
              "hf_requests": sources.hf_requests, "duplicates": 0}
+    if sources.deepmind_failures:
+        notes["deepmind_connection_failures"] = sources.deepmind_failures
     network_ok = sources.ok - int("local:hn_story" not in sources.failed)
     if network_ok == 0:
         with writing(settings.db_path, factory) as session:

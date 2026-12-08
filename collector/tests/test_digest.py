@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from techpulse_collector.config import Settings
 from techpulse_collector.digest.events import Candidate, article_version, extract, relevant, window
 from techpulse_collector.digest.runner import assemble, mail_message, run_digest, send as smtp_send
-from techpulse_collector.digest.sources import parse_feed
+from techpulse_collector.digest.sources import Sources, parse_feed
 from techpulse_collector.models import AIEvent, CollectionRun, DigestIssue, DigestRun
 from techpulse_collector.storage import init_db, make_engine, make_session_factory, run_lock
 
@@ -34,6 +34,8 @@ def db(tmp_path):
 
 
 def transport(request):
+    if request.url.host == "hn.algolia.com":
+        return httpx.Response(200, json={"hits": [], "nbPages": 0})
     if request.url.host == "api.github.com":
         assert request.headers["Authorization"] == "Bearer mock-token"
         return httpx.Response(200, json=[{
@@ -154,6 +156,9 @@ def test_daily_digest_distinguishes_failed_and_empty_sources(
     def source_response(request):
         if request.url.host == "hnrss.org" and hn_status == 429:
             return httpx.Response(429, text="should-never-leak@example.com")
+        if request.url.host == "hn.algolia.com":
+            assert hn_status == 429
+            return httpx.Response(200, json={"hits": [], "nbPages": 0})
         if request.url.host == "api.github.com":
             count = github_count if "/anthropics/claude-code/" in request.url.path else 0
             return httpx.Response(200, json=[{
@@ -188,9 +193,11 @@ def test_daily_digest_distinguishes_failed_and_empty_sources(
             assert notes["sources_failed"] == {"hnrss": "HTTPStatusError"}
             assert notes["source_http_status"] == {"hnrss": 429}
             assert "hnrss" not in notes["source_candidate_counts"]
+            assert notes["source_candidate_counts"]["hn-algolia"] == 0
         else:
             assert notes["sources_failed"] == notes["source_http_status"] == {}
             assert notes["source_candidate_counts"]["hnrss"] == 0
+            assert "hn-algolia" not in notes["source_candidate_counts"]
         if github_count:
             assert issue.event_count > 0
 
@@ -231,6 +238,75 @@ def test_hn_rss_retries_connection_timeout_once(db, recovers):
         assert notes["sources_failed"].get("hnrss") == (None if recovers else "ConnectTimeout")
         for body in (issue.body_html, issue.body_text):
             assert ("HN RSS（连接超时）" in body) == (not recovers)
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_deepmind_reconnect_records_failed_tls_peer(db, caplog, recovers):
+    settings, factory = db
+    delays = []
+    attempts = []
+
+    def source_response(request):
+        if request.url.host != "deepmind.google":
+            return transport(request)
+        attempts.append(list(delays))
+        assert request.headers["Connection"] == "close"
+        if len(attempts) == 2 and recovers:
+            return transport(request)
+        trace = request.extensions["trace"]
+        trace("connection.connect_tcp.started", {"host": "deepmind.google"})
+        peer = Mock()
+        peer.get_extra_info.return_value = ("216.239.34.21", 443)
+        trace("connection.connect_tcp.complete", {"return_value": peer})
+        trace("connection.start_tls.started", {})
+        raise httpx.ConnectError("failed handshake", request=request)
+
+    assert run_digest(settings, clock=lambda: NOW, sleep=delays.append, sender=Mock(),
+                      transport=httpx.MockTransport(source_response)) == 0
+    assert attempts == [[], [2]]
+    assert "216.239.34.21" in caplog.text
+    with factory() as session:
+        notes = json.loads(session.scalar(select(DigestRun)).notes)
+        assert notes["sources_failed"].get("deepmind") == (None if recovers else "ConnectError")
+        assert notes["deepmind_connection_failures"] == [
+            {"attempt": attempt, "stage": "tls", "host": "deepmind.google",
+             "target_ip": "216.239.34.21", "error": "ConnectError"}
+            for attempt in range(1, 2 if recovers else 3)
+        ]
+
+
+def test_hn_algolia_uses_content_day_and_deduplicates_local_and_search_results(db):
+    settings, _ = db
+    requested = []
+
+    def hit(hn_id, url, stamp=START + 1):
+        return {"objectID": str(hn_id), "url": url, "created_at_i": stamp, "title": f"LLM {hn_id}"}
+
+    def search(request):
+        params = request.url.params
+        query, page = params["query"], params["page"]
+        requested.append((query, page))
+        assert request.url.path == "/api/v1/search_by_date"
+        assert params["tags"] == "story"
+        assert params["numericFilters"] == f"points>=30,created_at_i>={START},created_at_i<{STOP}"
+        hits = {
+            ("LLM", "0"): [hit(10, "https://elsewhere.example/reposted"), hit(11, "http://local.example/post#part"),
+                           hit(12, "https://new.example/post"), hit(13, None, STOP)],
+            ("LLM", "1"): [hit(14, None, START)],
+            ("GPT", "0"): [hit(12, "https://other.example/post"), hit(15, "https://new.example/post")],
+        }.get((query, page), [])
+        return httpx.Response(200, json={"nbPages": 2 if query == "LLM" else 1, "hits": hits})
+
+    with httpx.Client(transport=httpx.MockTransport(search)) as client:
+        sources = Sources(client, settings, lambda: NOW, lambda _: None, START, STOP)
+        sources.candidates.append(Candidate("local:hn_story", "https://local.example/post", "Local LLM",
+                                            raw={"hn_id": 10}))
+        candidates = sources.hn_algolia()
+
+    assert requested == [("LLM", "0"), ("LLM", "1"), ("GPT", "0"), ("Claude", "0")]
+    assert [(item.raw["hn_id"], item.url) for item in candidates] == [
+        (12, "https://new.example/post"), (14, "https://news.ycombinator.com/item?id=14"),
+    ]
 
 
 def test_no_network_leaves_hourly_state_alone(db):
@@ -317,7 +393,7 @@ def feed_transport(*articles):
             return httpx.Response(200, json=[])
         items = []
         for url, title, body, published_at in articles:
-            feed = ("www.qbitai.com" if "media.example/" in url else
+            feed = ("www.geekpark.net" if "media.example/" in url else
                     "hnrss.org" if "other.example/" in url else "blog.google")
             if request.url.host != feed:
                 continue
@@ -378,7 +454,7 @@ def test_aws_same_event_different_media_skips_until_scope_expands(db):
               rewrite[2] + " Local deployment is now available in eu-west-1.", STOP + 86400)
     assert publish(db, 0, first) == 0
     _, [original] = edition(db, "2026-12-01")
-    assert original.source_id == "rss:qbitai"
+    assert original.source_id == "rss:geekpark"
     assert publish(db, 1, rewrite) == 0
     assert edition(db, "2026-12-02")[1] == []
     assert publish(db, 2, update) == 0

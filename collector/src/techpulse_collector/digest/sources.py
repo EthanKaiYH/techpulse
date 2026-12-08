@@ -2,23 +2,30 @@
 
 from datetime import datetime
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote, urljoin
+import logging
+import socket
+from urllib.parse import quote, urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
-from httpx import ConnectError, HTTPStatusError, TimeoutException
+from httpx import ConnectError, HTTPStatusError, RemoteProtocolError, TimeoutException
 from sqlalchemy import select
 
 from ..models import HnStory
 from .events import Candidate, public_url, relevant, text_only
+
+logger = logging.getLogger(__name__)
 
 RSS = (
     ("openai-news", "https://openai.com/news/rss.xml", "openai"),
     ("deepmind", "https://deepmind.google/blog/rss.xml", "google"),
     ("google-ai", "https://blog.google/technology/ai/rss/", "google"),
     ("github-changelog", "https://github.blog/changelog/feed/", "github"),
-    ("qbitai", "https://www.qbitai.com/feed", None),
+    ("leiphone-ai", "https://www.leiphone.com/feed/categoryRss/name/ai", None),
+    ("geekpark", "https://www.geekpark.net/rss", None),
     ("hnrss", "https://hnrss.org/newest?q=LLM+OR+GPT+OR+Claude&points=30", None),
 )
+HN_SEARCH = "https://hn.algolia.com/api/v1/search_by_date"
+HN_KEYWORDS = ("LLM", "GPT", "Claude")
 REPOS = {
     "anthropics/claude-code": "anthropic",
     "openai/openai-agents-python": "openai",
@@ -75,7 +82,7 @@ def parse_feed(content: bytes, source: str, base: str, vendor: str | None) -> li
             if "copilot" not in (title + " " + body).casefold():
                 continue
             kind = "tool_update"
-        elif not relevant(title + " " + body) and source in {"qbitai", "hnrss"}:
+        elif source in {"geekpark", "qbitai", "hnrss"} and not relevant(title + " " + body):
             continue
         published = field("pubDate", "published", "updated", "date")
         result.append(Candidate("rss:" + source, url, title, body, timestamp(published),
@@ -95,6 +102,11 @@ def local_stories(session, start: int, stop: int) -> list[Candidate]:
     ]
 
 
+def hn_url_key(url: str) -> tuple[str, str, str]:
+    parts = urlsplit(url)
+    return parts.netloc.lower(), parts.path or "/", parts.query
+
+
 class Sources:
     def __init__(self, client, settings, clock, sleep, start: int, stop: int):
         self.client = client
@@ -107,6 +119,7 @@ class Sources:
         self.ok = 0
         self.failed: dict[str, str] = {}
         self.http_errors: dict[str, int] = {}
+        self.deepmind_failures: list[dict] = []
         self.candidate_counts: dict[str, int] = {}
         self.skipped: dict[str, str] = {}
         self.github_requests = 0
@@ -138,16 +151,96 @@ class Sources:
         self.ok += 1
 
     def rss(self, source: str, url: str, vendor: str | None) -> list[Candidate]:
-        try:
-            response = self.get(url)
-        except (ConnectError, TimeoutException, HTTPStatusError) as exc:
-            if source != "hnrss":
-                raise
-            if isinstance(exc, HTTPStatusError) and exc.response.status_code not in (502, 503, 504):
-                raise
-            self.sleep(1)
+        if source == "deepmind":
+            response = self.deepmind(url)
+        elif source == "hnrss":
+            try:
+                response = self.get(url)
+            except (ConnectError, TimeoutException, HTTPStatusError) as exc:
+                if isinstance(exc, HTTPStatusError) and exc.response.status_code not in (502, 503, 504):
+                    raise
+                self.sleep(1)
+                response = self.get(url)
+        else:
             response = self.get(url)
         return parse_feed(response.content, source, url, vendor)
+
+    def deepmind(self, url):
+        for attempt in (1, 2):
+            target = urlsplit(url).hostname
+            peer = None
+            stage = "connection"
+
+            def trace(event, info):
+                nonlocal target, peer, stage
+                if event == "connection.connect_tcp.started":
+                    target = info["host"]
+                    peer = None
+                    stage = "tcp"
+                elif event == "connection.connect_tcp.complete":
+                    stage = "http"
+                    try:
+                        address = info["return_value"].get_extra_info("server_addr")
+                    except OSError:
+                        address = None
+                    if address:
+                        peer = address[0]
+                elif event == "connection.start_tls.started":
+                    stage = "tls"
+                elif event == "connection.start_tls.complete":
+                    stage = "http"
+
+            try:
+                return self.get(url, headers={"Connection": "close"}, extensions={"trace": trace})
+            except (ConnectError, TimeoutException, RemoteProtocolError) as exc:
+                details = {"attempt": attempt, "stage": stage, "host": target,
+                           "target_ip": peer, "error": type(exc).__name__}
+                if stage == "tcp" and peer is None:
+                    try:
+                        details["dns_addresses"] = sorted({
+                            address[4][0] for address in socket.getaddrinfo(target, 443, type=socket.SOCK_STREAM)
+                        })
+                    except OSError:
+                        details["dns_addresses"] = []
+                self.deepmind_failures.append(details)
+                logger.warning("DeepMind RSS connection failure: %s", details)
+                if attempt == 2:
+                    raise
+                self.sleep(2)
+
+    def hn_algolia(self) -> list[Candidate]:
+        # The hourly collector's candidates retain priority over the supplemental matches.
+        seen_ids = {item.raw["hn_id"] for item in self.candidates if "hn_id" in item.raw}
+        seen_urls = {hn_url_key(item.url) for item in self.candidates if item.source == "local:hn_story"}
+        output = []
+        for query in HN_KEYWORDS:
+            for page in range(3):
+                data = self.get(HN_SEARCH, params={
+                    "query": query, "tags": "story",
+                    "numericFilters": f"points>=30,created_at_i>={self.start},created_at_i<{self.stop}",
+                    "hitsPerPage": 100, "page": page,
+                }).json()
+                for hit in data["hits"]:
+                    stamp = timestamp(hit.get("created_at_i"))
+                    object_id = hit.get("objectID")
+                    title = text_only(hit.get("title") or "")
+                    if not (isinstance(object_id, str) and object_id.isascii() and object_id.isdecimal()
+                            and stamp is not None and self.start <= stamp < self.stop and title):
+                        continue
+                    hn_id = int(object_id)
+                    url = public_url(hit.get("url") or "") or f"https://news.ycombinator.com/item?id={hn_id}"
+                    key = hn_url_key(url)
+                    duplicate = hn_id in seen_ids or key in seen_urls
+                    seen_ids.add(hn_id)
+                    seen_urls.add(key)
+                    if not duplicate:
+                        output.append(Candidate("api:hn-algolia", url, title, text_only(hit.get("story_text") or ""),
+                                                stamp, raw={"hn_id": hn_id}))
+                if page + 1 >= data["nbPages"]:
+                    break
+            else:
+                self.skipped[f"hn-algolia:{query}"] = "page_budget"
+        return output
 
     def in_range(self, stamp):
         return stamp is not None and self.start <= stamp < self.stop + 86400
@@ -263,6 +356,8 @@ class Sources:
         session.rollback()  # Close the local read transaction before the network work.
         for source, url, vendor in RSS:
             self.fetch(source, lambda: self.rss(source, url, vendor))
+        if "hnrss" in self.failed:
+            self.fetch("hn-algolia", self.hn_algolia)
         self.fetch("openrouter", self.openrouter)
         self.fetch("hf-mirror", self.hf_models)
         for repo, vendor in REPOS.items():
