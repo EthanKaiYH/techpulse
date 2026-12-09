@@ -6,6 +6,7 @@ import re
 from urllib.parse import urlsplit
 
 from ..models import AIEvent
+from .events import MODEL_RELEASE_VENDORS, OFFICIAL_MODEL_SOURCES, OFFICIAL_TOOL_CHANGELOGS
 
 SECTION_LIMIT = 5
 
@@ -144,11 +145,21 @@ def _classify(event: AIEvent, body: str) -> tuple[Pick | None, Pick | None]:
 
 def select_for_edition(events: list[AIEvent], hn_bodies: dict[int, str]) -> list[AIEvent]:
     """Input is newest first. Keep the best item for each project across both sections."""
-    model_events = [event for event in events if event.event_type in {"model_release", "model_data"}]
+    model_events = [
+        event for event in events if event.event_type == "model_data"
+        or (event.event_type == "model_release" and event.source_id in OFFICIAL_MODEL_SOURCES
+            and event.vendor in MODEL_RELEASE_VENDORS and event.model_name)
+    ]
+    execution_models = [event for event in events if event.event_type == "execution_model"
+                        and event.source_id == "api:hf-mirror"]
+    changelogs = [event for event in events if event.source_id in OFFICIAL_TOOL_CHANGELOGS
+                  and event.event_type == "tool_update"]
     deployments: list[AIEvent] = []
     tools: list[Pick] = []
     engineering: list[Pick] = []
     for event in events:
+        if event.source_id in OFFICIAL_TOOL_CHANGELOGS:
+            continue
         if event.event_type not in {"tool_update", "industry_news", "agent_delivery"}:
             continue
         if event.event_type == "industry_news" and "digest_evidence" in json.loads(event.raw_json):
@@ -180,6 +191,8 @@ def select_for_edition(events: list[AIEvent], hn_bodies: dict[int, str]) -> list
         ranked = [free, *[pick for pick in ranked if pick is not free]]
     return [
         *model_events,
+        *execution_models,
+        *changelogs,
         *take(ranked, "tool_update"),
         *take(sorted(engineering, key=lambda pick: pick.score, reverse=True), "agent_delivery"),
         *deployments,

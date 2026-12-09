@@ -6,7 +6,7 @@ import re
 from urllib.parse import urlsplit
 
 from ..models import AIEvent
-from .events import MODEL_NAMES, article_version, normalize_model
+from .events import MODEL_NAMES, OFFICIAL_MODEL_SOURCES, OFFICIAL_TOOL_CHANGELOGS, article_version, normalize_model
 
 
 PREVIEW = r"\b(?:teas\w+|preview\w*|plans? to|expected to|reportedly|rumou?rs?)\b|预告|预览|据称|计划推出"
@@ -96,7 +96,7 @@ def _state(text: str) -> int | None:
 
 
 def evidence(event: AIEvent, body: str, *, displayed: bool = False) -> Evidence | None:
-    if event.source_id.startswith("github:"):
+    if event.source_id.startswith("github:") or event.source_id in OFFICIAL_TOOL_CHANGELOGS:
         # GitHub candidates are releases from the configured tool repositories.
         return None
     title = event.title
@@ -112,7 +112,7 @@ def evidence(event: AIEvent, body: str, *, displayed: bool = False) -> Evidence 
             return None
         key = ("deployment", "aws", *(platforms or ["openai+anthropic"]))
         section = "industry_news"
-    elif (products and event.event_type != "model_data"
+    elif (products and event.source_id in OFFICIAL_MODEL_SOURCES and event.event_type not in {"model_data", "execution_model"}
           and (_state(title) is not None or displayed and _state(body) is not None
                or products[0] in _models(body) and _state(body) is not None)):
         vendor, product = products[0]
@@ -185,7 +185,7 @@ def saved_evidence(event: AIEvent) -> Evidence | None:
 def official(event: AIEvent, key: tuple[str, ...]) -> bool:
     domains = {
         "aws": ("aws.amazon.com",),
-        "google": ("google.com", "deepmind.google"),
+        "google": ("google.com", "blog.google", "deepmind.google"),
         "openai": ("openai.com",),
         "anthropic": ("anthropic.com", "claude.com"),
     }.get(key[1], ())

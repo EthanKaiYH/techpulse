@@ -3,15 +3,17 @@
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 import logging
+import re
 import socket
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
+from bs4 import BeautifulSoup
 from httpx import ConnectError, HTTPStatusError, RemoteProtocolError, TimeoutException
 from sqlalchemy import select
 
 from ..models import HnStory
-from .events import Candidate, public_url, relevant, text_only
+from .events import EXECUTION_MODEL_PUBLISHERS, MODEL_RELEASE_VENDORS, SHANGHAI, Candidate, public_url, relevant, text_only
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +28,9 @@ RSS = (
 )
 HN_SEARCH = "https://hn.algolia.com/api/v1/search_by_date"
 HN_KEYWORDS = ("LLM", "GPT", "Claude")
+ANTIGRAVITY_CHANGELOG = "https://antigravity.google/docs/changelog/"
 REPOS = {
+    "openai/codex": "openai",
     "anthropics/claude-code": "anthropic",
     "openai/openai-agents-python": "openai",
     "vercel/ai": "vercel",
@@ -35,10 +39,7 @@ REPOS = {
     "langchain-ai/langchain": "langchain",
 }
 HF_ROOT = "https://hf-mirror.com"
-HF_VENDORS = {
-    "qwen", "deepseek-ai", "zai-org", "meta-llama", "mistralai", "google",
-    "microsoft", "nvidia", "openai", "moonshotai",
-}
+HF_REQUEST_BUDGET = 10 + len(EXECUTION_MODEL_PUBLISHERS)
 
 
 def timestamp(value) -> int | None:
@@ -245,8 +246,48 @@ class Sources:
     def in_range(self, stamp):
         return stamp is not None and self.start <= stamp < self.stop + 86400
 
+    def antigravity(self) -> list[Candidate]:
+        page = BeautifulSoup(self.get(ANTIGRAVITY_CHANGELOG).content, "html.parser")
+        panels = page.select(".rn-panel[data-panel-id]")
+        if not any(panel.select_one("article.release-entry") for panel in panels):
+            raise ValueError("Antigravity 更新日志结构变化")
+        output = []
+        for panel in panels:
+            heading = panel.select_one(".rn-panel-heading")
+            if not heading:
+                continue
+            for entry in panel.select("article.release-entry"):
+                version = entry.find("h3")
+                card = entry.select_one(".rn-card")
+                day = entry.find("time")
+                if not (version and card and day and entry.get("id")):
+                    continue
+                tag = version.get_text(strip=True)
+                if not re.fullmatch(r"v?\d+(?:\.\d+){2,3}", tag):
+                    continue
+                release_time = entry.get("data-release-time", "")
+                if release_time.isdecimal():
+                    stamp = timestamp(int(release_time) // 1000)
+                else:
+                    try:
+                        release_date = datetime.strptime(day.get_text(" ", strip=True), "%B %d, %Y")
+                    except ValueError:
+                        continue
+                    stamp = int(release_date.replace(tzinfo=SHANGHAI).timestamp())
+                if self.in_range(stamp):
+                    query = urlencode({"tab": panel["data-panel-id"], "version": tag.lstrip("v")})
+                    url = f"{ANTIGRAVITY_CHANGELOG}?{query}#{entry['id']}"
+                    output.append(Candidate("official:antigravity", url,
+                                            f"{heading.get_text(strip=True)} · {tag}",
+                                            card.get_text(" ", strip=True), stamp,
+                                            vendor="google", kind="tool_update"))
+        return output
+
     def github(self, repo, vendor):
         output = []
+        headers = {"Accept": "application/vnd.github+json"}
+        if self.settings.github_token:
+            headers["Authorization"] = f"Bearer {self.settings.github_token}"
         for page in range(1, 4):
             if self.github_requests >= self.settings.digest_github_budget:
                 self.skipped[repo] = "budget"
@@ -254,11 +295,8 @@ class Sources:
             self.github_requests += 1
             response = self.get(
                 "https://api.github.com/repos/" + repo + "/releases",
-                headers={
-                    "Authorization": f"Bearer {self.settings.github_token}",
-                    "Accept": "application/vnd.github+json",
-                },
-                params={"per_page": 30, "page": page},
+                headers=headers,
+                params={"per_page": 12 if repo == "openai/codex" else 30, "page": page},
                 follow_redirects=False,
             )
             rows = response.json()
@@ -267,10 +305,14 @@ class Sources:
             for row in rows:
                 stamp = timestamp(row.get("published_at"))
                 url = public_url(row.get("html_url") or "")
-                title = row.get("name") or row.get("tag_name")
+                tag = row.get("tag_name") or ""
+                title = row.get("name") or tag
                 if row.get("draft") or row.get("prerelease") or not self.in_range(stamp) or not url or not title:
                     continue
-                output.append(Candidate("github:" + repo, url, f"{repo.split('/')[-1]} · {title}",
+                if repo == "openai/codex" and not re.fullmatch(r"(?:rust-)?v?\d+(?:\.\d+){2}", tag):
+                    continue
+                project = "Codex CLI" if repo == "openai/codex" else repo.split("/")[-1]
+                output.append(Candidate("github:" + repo, url, f"{project} · {title}",
                                         row.get("body") or "", stamp, vendor=vendor, kind="tool_update", raw=row))
             if not rows or "next" not in response.links:
                 break
@@ -300,7 +342,7 @@ class Sources:
         return output
 
     def hf_get(self, path, **kwargs):
-        if self.hf_requests >= 10 or self.hf_throttled:
+        if self.hf_requests >= HF_REQUEST_BUDGET or self.hf_throttled:
             raise ValueError("HF 请求预算耗尽")
         if self.hf_requests:
             self.sleep(2)
@@ -311,8 +353,11 @@ class Sources:
             self.hf_throttled = getattr(getattr(exc, "response", None), "status_code", None) == 429
             raise
 
-    def hf_models(self):
-        rows = self.hf_get("/api/models", params={"sort": "createdAt", "direction": -1, "limit": 100})
+    def hf_models(self, author=None):
+        params = {"sort": "createdAt", "direction": -1, "limit": 100}
+        if author:
+            params["author"] = author
+        rows = self.hf_get("/api/models", params=params)
         if not isinstance(rows, list):
             raise ValueError("无效 HF 模型列表")
         output = []
@@ -320,10 +365,19 @@ class Sources:
             identifier = row.get("id") or ""
             vendor, sep, model = identifier.partition("/")
             stamp = timestamp(row.get("createdAt"))
-            if sep and model and vendor.casefold() in HF_VENDORS and self.in_range(stamp):
-                output.append(Candidate("api:hf-mirror", HF_ROOT + "/" + quote(identifier, safe="/"),
-                                        model, published_at=stamp, vendor=vendor, model=model,
-                                        kind="model_release", raw=row))
+            if not (sep and model and self.in_range(stamp)):
+                continue
+            if author:
+                if vendor.casefold() != author.casefold():
+                    continue
+                vendor, kind = EXECUTION_MODEL_PUBLISHERS[author], "execution_model"
+            elif vendor.casefold() in MODEL_RELEASE_VENDORS:
+                kind = "model_release"
+            else:
+                continue
+            output.append(Candidate("api:hf-mirror", HF_ROOT + "/" + quote(identifier, safe="/"),
+                                    model, published_at=stamp, vendor=vendor, model=model,
+                                    kind=kind, raw=row))
         return output
 
     def enrich_hf(self):
@@ -335,7 +389,7 @@ class Sources:
             if not isinstance(identifier, str) or "/" not in identifier:
                 continue
             if identifier not in self.hf_details:
-                if self.hf_requests >= 10 or self.hf_throttled:
+                if self.hf_requests >= HF_REQUEST_BUDGET or self.hf_throttled:
                     break
                 try:
                     detail = self.hf_get("/api/models/" + quote(identifier, safe="/"))
@@ -358,10 +412,13 @@ class Sources:
             self.fetch(source, lambda: self.rss(source, url, vendor))
         if "hnrss" in self.failed:
             self.fetch("hn-algolia", self.hn_algolia)
+        self.fetch("antigravity", self.antigravity)
         self.fetch("openrouter", self.openrouter)
         self.fetch("hf-mirror", self.hf_models)
+        for author in EXECUTION_MODEL_PUBLISHERS:
+            self.fetch(f"hf-models:{author}", lambda: self.hf_models(author))
         for repo, vendor in REPOS.items():
-            if not self.settings.github_token:
+            if not self.settings.github_token and repo != "openai/codex":
                 self.skipped[repo] = "missing_token"
             elif self.github_requests >= self.settings.digest_github_budget:
                 self.skipped[repo] = "budget"

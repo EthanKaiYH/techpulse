@@ -15,6 +15,12 @@ def event(event_id, title, body="", kind="industry_news", url=None, hn_id=None, 
 def test_sections_cap_free_slot_and_preserve_models():
     models = [event(80, "Model launch", kind="model_release"),
               event(81, "New context window", kind="model_data")]
+    models[0].source_id = "rss:openai-news"
+    models[0].vendor = "openai"
+    models[0].model_name = "Test Model"
+    repost = event(82, "Repost of Model launch", kind="model_release")
+    repost.vendor = models[0].vendor
+    repost.model_name = models[0].model_name
     tools = [
         event(i, f"Show HN: Project-{i} – Python agent sandbox", "Reference implementation and tracing",
               url=f"https://github.com/user/project-{i}")
@@ -26,7 +32,7 @@ def test_sections_cap_free_slot_and_preserve_models():
     ]
     free = event(30, "New model playground", "Try Claude Sonnet for free with 10 free credits in our playground.",
                  url="https://openrouter.ai/announcements/playground")
-    picks = select_for_edition([*models, *tools, *articles, free], {})
+    picks = select_for_edition([*models, repost, *tools, *articles, free], {})
     assert picks[:2] == models
     assert picks[2] is free
     assert [item.id for item in picks[2:] if item.event_type == "tool_update"] == [30, 1, 2, 3, 4]

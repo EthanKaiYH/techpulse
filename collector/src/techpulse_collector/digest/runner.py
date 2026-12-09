@@ -31,12 +31,18 @@ SOURCE_NAMES = {
     "hn-algolia": "HN Algolia",
     "openrouter": "OpenRouter",
     "hf-mirror": "Hugging Face 镜像",
+    "hf-models:Qwen": "Qwen 模型仓库",
+    "hf-models:deepseek-ai": "DeepSeek 模型仓库",
+    "hf-models:MiniMaxAI": "MiniMax 模型仓库",
+    "hf-models:zai-org": "GLM 模型仓库",
     "openai-news": "OpenAI News",
     "deepmind": "Google DeepMind",
     "google-ai": "Google AI",
     "github-changelog": "GitHub Changelog",
     "leiphone-ai": "雷峰网人工智能",
     "geekpark": "极客公园",
+    "openai/codex": "Codex 官方更新日志",
+    "antigravity": "Antigravity 官方更新日志",
 }
 
 

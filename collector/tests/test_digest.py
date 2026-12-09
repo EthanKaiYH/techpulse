@@ -21,6 +21,17 @@ START, STOP = window(DAY)
 NOW = STOP + 6 * 3600
 
 
+def antigravity_page(*versions):
+    entries = "".join(
+        f'<article class="release-entry" id="rel-{tag}" data-release-time="{stamp * 1000}">'
+        f'<h3>{tag}</h3><time>December 1, 2026</time><div class="rn-card">Fix bugs.</div></article>'
+        for tag, stamp in versions
+    )
+    return httpx.Response(200, text='<section class="rn-panel" data-panel-id="hub">'
+                                     '<h2 class="rn-panel-heading">Antigravity App</h2>'
+                                     f'{entries}</section>')
+
+
 @pytest.fixture
 def db(tmp_path):
     path = tmp_path / "digest.db"
@@ -34,6 +45,8 @@ def db(tmp_path):
 
 
 def transport(request):
+    if request.url.host == "antigravity.google":
+        return antigravity_page(("v1.0.0", START - 1))
     if request.url.host == "hn.algolia.com":
         return httpx.Response(200, json={"hits": [], "nbPages": 0})
     if request.url.host == "api.github.com":
@@ -129,7 +142,7 @@ def test_retry_idempotence_and_manual_resend(db, initial_errors):
         assert all(event.source_url in issue.body_text for event in events)
         assert session.scalar(select(func.count()).select_from(CollectionRun)) == 0
         original = issue.body_text
-    assert sleeps.count(60) == 1 and sleeps.count(2) == 1
+    assert sleeps[-1] == 60 and sleeps.count(60) == 1
     assert run_digest(settings, **kwargs) == 0 and len(mail) == 2
     assert mail[0]["Message-ID"] == mail[1]["Message-ID"]
     assert "12 月 1 日刊" in str(mail[0]["Subject"])
@@ -154,6 +167,8 @@ def test_daily_digest_distinguishes_failed_and_empty_sources(
         monkeypatch.setattr("techpulse_collector.digest.runner.LLMClient", Mock(return_value=client))
 
     def source_response(request):
+        if request.url.host == "antigravity.google":
+            return antigravity_page(("v1.0.0", START - 1))
         if request.url.host == "hnrss.org" and hn_status == 429:
             return httpx.Response(429, text="should-never-leak@example.com")
         if request.url.host == "hn.algolia.com":
@@ -275,6 +290,70 @@ def test_deepmind_reconnect_records_failed_tls_peer(db, caplog, recovers):
         ]
 
 
+def test_stable_official_changelogs_and_non_text_models_in_edition(db):
+    settings, _ = db
+
+    def response(request):
+        if request.url.host == "antigravity.google":
+            return antigravity_page(("v2.3.0", START), ("v2.4.0-beta", START), ("v2.2.0", START - 1))
+        if request.url.path == "/repos/openai/codex/releases":
+            releases = [("rust-v1.2.0", False, False), ("rust-v1.3.0-beta", True, False),
+                        ("rust-v1.4.0", True, False), ("rust-v1.5.0", False, True)]
+            return httpx.Response(200, json=[
+                {"tag_name": tag, "prerelease": preview, "draft": draft,
+                 "body": "Bug fixes.", "published_at": "2026-12-01T02:00:00Z",
+                 "html_url": f"https://github.com/openai/codex/releases/tag/{tag}"}
+                for tag, preview, draft in releases
+            ])
+        if request.url.host in {"openai.com", "deepmind.google", "hnrss.org"}:
+            title = {"openai.com": "Introducing GPT Image 2", "deepmind.google": "Introducing Lyria 3",
+                     "hnrss.org": "Introducing GPT-7, leaked on HN"}[request.url.host]
+            return httpx.Response(200, text=f"<rss><channel><item><title>{title}</title>"
+                f"<link>https://{request.url.host}/launch</link><pubDate>2026-12-01T02:00:00Z</pubDate>"
+                "</item></channel></rss>")
+        return transport(request)
+
+    assert run_digest(settings, clock=lambda: NOW, sleep=lambda _: None, sender=Mock(),
+                      transport=httpx.MockTransport(response)) == 0
+    _, events = edition(db, DAY.isoformat())
+    assert {e.title for e in events if e.event_type == "model_release"} == {
+        "Introducing GPT Image 2", "Introducing Lyria 3",
+    }
+    assert {e.title for e in events if e.event_type == "tool_update"} == {
+        "Codex CLI · rust-v1.2.0", "Antigravity App · v2.3.0",
+    }
+
+
+def test_execution_models_use_the_four_official_publishers_and_own_section(db):
+    settings, _ = db
+    models = {"Qwen": "Qwen-Image", "deepseek-ai": "DeepSeek-V4", "MiniMaxAI": "MiniMax-M3", "zai-org": "GLM-5"}
+    authors = []
+
+    def response(request):
+        if request.url.host == "hf-mirror.com" and request.url.path == "/api/models":
+            author = request.url.params.get("author")
+            if not author:
+                return httpx.Response(200, json=[{"id": "openai/OpenAI-Model", "createdAt": START + 1}])
+            authors.append(author)
+            model = models[author]
+            return httpx.Response(200, json=[
+                {"id": f"{author}/{model}", "createdAt": START + 1},
+                {"id": f"unofficial/{model}", "createdAt": START + 1},
+                {"id": f"{author}/{model}-old", "createdAt": START - 1},
+            ])
+        return transport(request)
+
+    assert run_digest(settings, clock=lambda: NOW, sleep=lambda _: None, sender=Mock(),
+                      transport=httpx.MockTransport(response)) == 0
+    issue, events = edition(db, DAY.isoformat())
+    assert authors == list(models)
+    assert {event.model_name for event in events if event.event_type == "execution_model"} == set(models.values())
+    assert "OpenAI-Model" in {event.model_name for event in events if event.event_type == "model_release"}
+    for body in (issue.body_text, issue.body_html):
+        assert "主力模型" in body and "执行层模型" in body
+        assert "模型发布" not in body
+
+
 def test_hn_algolia_uses_content_day_and_deduplicates_local_and_search_results(db):
     settings, _ = db
     requested = []
@@ -387,6 +466,8 @@ def test_delivery_carries_cc_and_keeps_owner(db):
 
 def feed_transport(*articles):
     def response(request):
+        if request.url.host == "antigravity.google":
+            return antigravity_page(("v1.0.0", START - 1))
         if request.url.host == "openrouter.ai":
             return httpx.Response(200, json={"data": []})
         if request.url.host in {"api.github.com", "hf-mirror.com"}:
@@ -425,7 +506,7 @@ def edition(db, day):
     ("Gemini 4 Live is now available in Google AI Studio.", "已开放"),
 ])
 def test_gemini_preview_and_announcement_keep_one_grounded_update(db, claim, label):
-    preview = ("https://news.example/teaser", "Google previews Gemini 4 Live", "", START)
+    preview = ("https://blog.google/teaser", "Google previews Gemini 4 Live", "", START)
     official = ("https://blog.google/gemini", "Introducing Gemini 4 Live and Gemini 4 Live Translate",
                 claim, STOP)
     rewrite = ("https://media.example/launch", "Google announces Gemini 4 Live", "", STOP + 1)
@@ -476,7 +557,7 @@ def test_same_url_timestamp_only_and_later_body_edit_with_original_timestamp(db)
 
 
 def test_separate_rollout_and_available_scopes_in_one_sentence(db):
-    lead = ("https://news.example/teaser", "Google previews Gemini 4 Live", "", START)
+    lead = ("https://blog.google/teaser", "Google previews Gemini 4 Live", "", START)
     launch = ("https://blog.google/launch", "Introducing Gemini 4 Live",
               "Gemini 4 Live is already available in the Gemini app for selected users, and is rolling out in Search. "
               "Gemini 4 Live Translate is now available in Google Translate.", STOP)

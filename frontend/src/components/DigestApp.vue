@@ -13,7 +13,8 @@ const originalError = ref('')
 let request: AbortController | undefined
 
 const sections = [
-  ['model_release', '模型发布'],
+  ['model_release', '主力模型'],
+  ['execution_model', '执行层模型'],
   ['model_data', '模型基础数据'],
   ['tool_update', '工具更新'],
   ['industry_news', '行业新闻'],
