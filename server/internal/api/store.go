@@ -14,7 +14,7 @@ import (
 )
 
 // SchemaVersion 是健康检查要求的 alembic_version。
-const SchemaVersion = "0003"
+const SchemaVersion = "0004"
 
 // QueryTimeout 是单个请求的数据库查询上限。
 const QueryTimeout = 3 * time.Second

@@ -28,7 +28,7 @@ from .models import Base, CollectionRun, CollectorState
 PACKAGE_DIR = Path(__file__).resolve().parent  # .../collector/src/techpulse_collector
 COLLECTOR_DIR = PACKAGE_DIR.parents[1]  # .../collector
 
-CURRENT_SCHEMA_REVISION = "0003"
+CURRENT_SCHEMA_REVISION = "0004"
 
 UTC = timezone.utc
 
@@ -154,6 +154,25 @@ def run_lock(db_path: Path):
         lock.release()
 
 
+@contextmanager
+def maintenance_lock(db_path):
+    """Maintenance must exclude both independent jobs. Never wait holding one lock."""
+    with run_lock(db_path) as collector:
+        if collector is None:
+            yield None
+            return
+        digest = FileLock(str(db_path) + ".digest.lock", timeout=0)
+        try:
+            digest.acquire()
+        except Timeout:
+            yield None
+            return
+        try:
+            yield collector
+        finally:
+            digest.release()
+
+
 class InitDbError(Exception):
     pass
 
@@ -163,7 +182,7 @@ def init_db(db_path: Path, dataset: str) -> dict:
     if dataset not in ("live", "sample"):
         raise InitDbError(f"未知数据集类型：{dataset!r}（只支持 live / sample）")
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with run_lock(db_path) as lock:
+    with maintenance_lock(db_path) as lock:
         if lock is None:
             raise InitDbError("skipped_busy：同一数据库的另一个写进程持有锁")
         engine = make_engine(db_path)

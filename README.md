@@ -1,4 +1,6 @@
-# TechPulse
+# TechPulse V2.0
+
+V2.0 adds resumable collection, cached model analysis and per-recipient delivery tracking. Administrators manage subscriptions and retries through the CLI. The website remains read-only. See the [upgrade and operations guide](DEPLOYMENT.md).
 
 TechPulse tracks repositories mentioned on Hacker News and collects public GitHub metadata and star snapshots. Its dashboard shows trends and collection health. A separate AI digest pipeline selects and summarizes updates and can deliver an edition by email when SMTP is configured. [简体中文](README.zh-CN.md)
 
@@ -58,4 +60,4 @@ For Go integration tests set `TECHPULSE_TEST_PYTHON` to the absolute path of the
 
 ## License and acknowledgements
 
-TechPulse v0.2.0 is offered under the [MIT License](LICENSE) for original project material. See [Third-party notices](THIRD_PARTY_NOTICES.md) for dependencies and content boundaries. SMTP acceptance and recording delivery cannot be made atomic. Check delivery before manually resending after an interruption. Maintainer: [EthanKai (EthanKaiYH)](https://github.com/EthanKaiYH). Development included AI-assisted work.
+TechPulse v2.0.0 is offered under the [MIT License](LICENSE) for original project material. See [Third-party notices](THIRD_PARTY_NOTICES.md) for dependencies and content boundaries. SMTP acceptance and recording delivery cannot be made atomic. Check delivery before manually resending after an interruption. Maintainer: [EthanKai (EthanKaiYH)](https://github.com/EthanKaiYH). Development included AI-assisted work.

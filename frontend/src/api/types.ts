@@ -180,3 +180,34 @@ export interface DigestDetail {
     event_type: string
   }[]
 }
+
+export interface SourceMetric {
+  status: 'ok' | 'failed' | 'cached' | 'skipped'
+  stage: string
+  ms: number
+  requests: number
+  count: number
+  observed: number
+  successes: number
+  streak: number
+}
+
+export interface DigestMetrics {
+  edition: {
+    issue_date: string
+    source_metrics: Record<string, SourceMetric>
+    edition_candidates: number
+    edition_selected: number
+    previously_sent_duplicates: number
+    tokens: number | null
+  } | null
+  state: string
+  started_at: number
+  calls: number
+  failures: number
+  accepted: number
+  failed: number
+  unknown: number
+  pending: number
+  retries: number
+}

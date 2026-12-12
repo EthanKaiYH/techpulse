@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import { api } from '../api/client'
 import type {
+  DigestMetrics,
   Freshness,
   RunDetailsResponse,
   RunHistoryItem,
@@ -31,6 +32,14 @@ const hist = ref<RunsHistoryResponse | null>(null)
 const refreshError = ref('')
 const lastRefreshAt = ref<number | null>(null) // 页面最近一次成功刷新时刻（本地钟）
 const refreshing = ref(false)
+const digest = ref<DigestMetrics | null>(null)
+const sourceLabels = { ok: '正常', failed: '失败', cached: '复用', skipped: '跳过' }
+const sourceRows = computed(() => Object.entries(digest.value?.edition?.source_metrics ?? {})
+  .sort(([, a], [, b]) => b.streak - a.streak || b.ms - a.ms))
+const failedSources = computed(() => sourceRows.value.filter(([, row]) => row.status === 'failed').length)
+function ratio(n: number, total: number) {
+  return total ? Math.round(n / total * 100) + '%' : '—'
+}
 
 /* ---------- 工具 ---------- */
 
@@ -205,6 +214,9 @@ async function refresh() {
   controller = new AbortController()
   const signal = controller.signal
   try {
+    void api.digestMetrics(signal).catch(() => null).then(result => {
+      if (seq === cycleSeq) digest.value = result
+    })
     const [latestResp, historyResp] = await Promise.all([
       api.latestRun(signal),
       api.runsHistory(HISTORY_HOURS, signal),
@@ -311,6 +323,51 @@ onBeforeUnmount(() => {
           <div class="section-label">近 24 小时每轮 GitHub 请求次数（已结束轮次，红点 = 有延后项）</div>
           <div v-if="chartRuns.length > 0" class="mon-chart" ref="chartEl"></div>
           <div v-else class="state-block slim">窗口内暂无已结束的运行记录。</div>
+        </section>
+
+        <section class="mon-section" aria-label="AI 日报运行概览">
+          <div class="section-label">AI 日报 · 最近一次采集 {{ digest?.edition?.issue_date }}</div>
+          <template v-if="digest?.edition">
+            <div class="mon-cards digest-cards">
+              <div class="mon-card">
+                <div class="mon-card-k">来源异常 / 总数</div>
+                <div class="mon-card-v num" :class="{ alert: failedSources }">{{ failedSources }} / {{ sourceRows.length }}</div>
+              </div>
+              <div class="mon-card">
+                <div class="mon-card-k">入选 / 候选 · 跨日去重</div>
+                <div class="mon-card-v num">{{ digest.edition.edition_selected }} / {{ digest.edition.edition_candidates }}
+                  ({{ ratio(digest.edition.edition_selected, digest.edition.edition_candidates) }}) ·
+                  {{ digest.edition.previously_sent_duplicates }} 条</div>
+              </div>
+              <div class="mon-card">
+                <div class="mon-card-k">AI 调用 / 失败 · 供应商报告的 Token</div>
+                <div class="mon-card-v num">{{ digest.calls }} / {{ digest.failures }} · {{ digest.edition.tokens?.toLocaleString() ?? '—' }}</div>
+              </div>
+              <div class="mon-card">
+                <div class="mon-card-k">SMTP 已接受 / 待发 / 失败 / 待核对</div>
+                <div class="mon-card-v num" :class="{ alert: digest.failed || digest.unknown }">
+                  {{ digest.accepted }} / {{ digest.pending }} / {{ digest.failed }} / {{ digest.unknown }} · 重试 {{ digest.retries }}
+                </div>
+              </div>
+            </div>
+            <details class="source-detail">
+              <summary>来源明细 · 成功率与连续失败按最近 7 轮实际请求统计</summary>
+              <div class="source-scroll">
+                <table class="mon-table">
+                  <thead><tr><th>来源</th><th>状态</th><th>耗时</th><th>请求</th><th>候选</th><th>成功率</th><th>连续失败</th></tr></thead>
+                  <tbody>
+                    <tr v-for="[name, row] in sourceRows" :key="name">
+                      <td>{{ name }}</td>
+                      <td :class="{ alert: row.status === 'failed' }">{{ sourceLabels[row.status] }} {{ row.stage }}</td>
+                      <td>{{ row.ms }} ms</td><td>{{ row.requests }}</td><td>{{ row.count }}</td>
+                      <td>{{ ratio(row.successes, row.observed) }}</td><td>{{ row.streak }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </template>
+          <div v-else class="state-block slim">{{ digest ? '暂无新版日报采集记录' : '日报指标暂不可用' }}</div>
         </section>
 
         <!-- 近期运行表 -->
@@ -556,6 +613,12 @@ onBeforeUnmount(() => {
 .mon-section {
   margin-top: 24px;
 }
+
+.digest-cards { margin: 10px 0; }
+.alert { color: #be482d; }
+.source-detail summary { cursor: pointer; color: var(--ink-3); font-size: var(--fs-label); }
+.source-scroll { overflow-x: auto; }
+.source-scroll table { white-space: nowrap; }
 
 .mon-chart {
   width: 100%;

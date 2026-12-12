@@ -29,7 +29,7 @@ from .storage import (
     get_state,
     make_engine,
     make_session_factory,
-    run_lock,
+    maintenance_lock,
     utc_date,
     utcnow_ts,
 )
@@ -45,7 +45,7 @@ def _ts(now: int, day_offset: int, hour: int = 2) -> int:
 
 def seed_demo(settings: Settings) -> int:
     now = utcnow_ts()
-    with run_lock(settings.db_path) as lock:
+    with maintenance_lock(settings.db_path) as lock:
         if lock is None:
             print("skipped_busy：同一数据库已有写进程持有锁，未写入样例")
             return 0

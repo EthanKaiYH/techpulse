@@ -39,7 +39,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("seed-demo", help="向 sample 库写入相对当前 UTC 日期的固定示例")
+    from .digest.admin import commands
+    commands(sub)
     digest = sub.add_parser("digest", help="生成和发送 AI 日报")
+    digest.add_argument("--collect-only", action="store_true", help="仅采集候选，重跑仅重试尚未缓存的来源")
+    digest.add_argument("--target", help="配合 --resend 定向补发到已订阅地址")
     digest.add_argument("--resend", metavar="YYYY-MM-DD", help="补发指定日期已生成的日报")
 
     sub.add_parser(
@@ -55,13 +59,17 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         settings = Settings.from_env(smoke=bool(getattr(args, "smoke", False)))
-        if args.command == "digest":
+        if args.command in ("digest", "subscriptions", "deliveries"):
             settings.load_digest_env()
     except ConfigError as exc:
         print(f"配置错误：{exc}", file=sys.stderr)
         return 2
     if getattr(args, "hn_item_id", None) is not None:
         settings.extra_item_id = args.hn_item_id
+
+    if args.command in ("subscriptions", "deliveries"):
+        from .digest.admin import manage
+        return manage(settings, args)
 
     if args.command == "init-db":
         try:
@@ -89,20 +97,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "digest":
         from .digest.runner import run_digest
 
-        return run_digest(settings, resend=args.resend)
+        return run_digest(settings, resend=args.resend, target=args.target, collect_only=args.collect_only)
 
     if args.command == "translate":
         if not settings.llm_api_key:
             print("未配置 TECHPULSE_LLM_API_KEY，跳过翻译", file=sys.stderr)
             return 2
-        from .storage import make_engine, make_session_factory
+        from .storage import make_engine, make_session_factory, run_lock
         from .translator import LLMClient, translate_phase
 
-        engine = make_engine(settings.db_path)
-        factory = make_session_factory(engine)
-        with factory() as session:
+        with run_lock(settings.db_path) as lock:
+            if lock is None:
+                print("采集或维护任务正在运行")
+                return 1
+            engine = make_engine(settings.db_path)
             llm = LLMClient(settings.llm_api_key, settings.llm_base_url, settings.llm_model)
-            stats = translate_phase(session, llm, settings.llm_budget)
+            try:
+                with make_session_factory(engine)() as session:
+                    stats = translate_phase(session, llm, settings.llm_budget)
+            finally:
+                llm.close()
+                engine.dispose()
         print(
             f"translate 完成：待译 {stats['pending']}，翻译 {stats['translated']}，"
             f"失败 {stats['failed']}，预算外剩余 {stats['remaining']}"

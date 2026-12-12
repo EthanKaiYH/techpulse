@@ -1,6 +1,7 @@
 import {
   ApiError,
   type DigestDetail,
+  type DigestMetrics,
   type DigestIssue,
   type Health,
   type ListSort,
@@ -62,6 +63,7 @@ function buildReposPath(p: RepoQuery): string {
 }
 
 export const api = {
+  digestMetrics: (signal?: AbortSignal) => getJSON<DigestMetrics>('/api/v1/digest/metrics', signal),
   digestIssues: (signal?: AbortSignal) =>
     getJSON<{ items: DigestIssue[] }>('/api/v1/digest/issues', signal),
   digestDetail: (date: string, signal?: AbortSignal, original = false) =>

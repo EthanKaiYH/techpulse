@@ -1,4 +1,6 @@
-# TechPulse
+# TechPulse V2.0
+
+V2.0 支持按来源恢复采集、复用 AI 分析结果和按地址追踪投递。管理员使用 CLI 管理订阅和补发，网站保持只读。升级前请阅读[迁移和运维指南](docs/TechPulse-V2.md)。
 
 TechPulse 从 Hacker News 提及的 GitHub 仓库中生成趋势榜，并采集公开仓库元数据和 Star 快照。看板展示榜单和采集运行状态。独立的 AI 日报流程负责筛选与摘要，配置 SMTP 后可发送邮件。 [English](README.md)
 
@@ -58,4 +60,4 @@ Go 集成测试通过 `TECHPULSE_TEST_PYTHON` 选择上述 Python 环境的绝�
 
 ## 许可与致谢
 
-TechPulse v0.2.0 的原创项目内容采用 [MIT 许可证](LICENSE)。依赖和数据范围见 [第三方归属](THIRD_PARTY_NOTICES.md)。SMTP 接收和数据库记录无法原子提交。中断后手动补发前请核对是否已投递。本项目包含 AI 辅助开发。 [EthanKai（EthanKaiYH）](https://github.com/EthanKaiYH)
+TechPulse v2.0.0 的原创项目内容采用 [MIT 许可证](LICENSE)。依赖和数据范围见 [第三方归属](THIRD_PARTY_NOTICES.md)。SMTP 接收和数据库记录无法原子提交。中断后手动补发前请核对是否已投递。本项目包含 AI 辅助开发。 [EthanKai（EthanKaiYH）](https://github.com/EthanKaiYH)

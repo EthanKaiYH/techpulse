@@ -45,6 +45,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/runs/latest", s.handleLatestRun)
 	mux.HandleFunc("GET /api/v1/runs/history", s.handleRunsHistory)
 	mux.HandleFunc("GET /api/v1/runs/{id}/details", s.handleRunDetails)
+	mux.HandleFunc("GET /api/v1/digest/metrics", s.digestMetrics)
 	mux.HandleFunc("GET /api/v1/digest/issues", s.digestIssues)
 	mux.HandleFunc("GET /api/v1/digest/issues/{date}", s.digestDetail)
 	return mux

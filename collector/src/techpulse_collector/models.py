@@ -205,3 +205,30 @@ class CollectorState(Base):
 
     key: Mapped[str] = mapped_column(Text, primary_key=True)
     value: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class Delivery(Base):
+    __tablename__ = "digest_delivery"
+    issue_id: Mapped[int] = mapped_column(ForeignKey("digest_issue.id"), primary_key=True)
+    address: Mapped[str] = mapped_column(Text, primary_key=True)
+    role: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(default=0)
+    error: Mapped[str | None] = mapped_column(Text)
+    accepted_at: Mapped[int | None]
+    retry_at: Mapped[int | None]
+
+
+class Subscription(Base):
+    __tablename__ = "digest_subscription"
+    address: Mapped[str] = mapped_column(Text, primary_key=True)
+    active: Mapped[int]
+    updated_at: Mapped[int]
+
+
+class Checkpoint(Base):
+    __tablename__ = "digest_checkpoint"
+    day: Mapped[str] = mapped_column(Text, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("digest_run.id"))
+    payload: Mapped[str] = mapped_column(Text)

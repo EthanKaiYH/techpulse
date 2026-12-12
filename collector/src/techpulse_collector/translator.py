@@ -36,6 +36,7 @@ class LLMClient:
         if not api_key:
             raise ValueError("LLM API key 未配置")
         self.model = model
+        self.total_tokens = None
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
             headers={"Authorization": f"Bearer {api_key}"},
@@ -69,6 +70,10 @@ class LLMClient:
         )
         resp.raise_for_status()
         data = resp.json()
+        usage = data.get("usage")
+        tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+        if isinstance(tokens, int) and tokens >= 0:
+            self.total_tokens = (self.total_tokens or 0) + tokens
         content = data["choices"][0]["message"]["content"]
         if not isinstance(content, str):
             raise ValueError("LLM 响应缺少文本内容")

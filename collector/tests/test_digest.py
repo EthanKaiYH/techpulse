@@ -13,7 +13,7 @@ from techpulse_collector.config import Settings
 from techpulse_collector.digest.events import Candidate, article_version, extract, relevant, window
 from techpulse_collector.digest.runner import assemble, mail_message, run_digest, send as smtp_send
 from techpulse_collector.digest.sources import Sources, parse_feed
-from techpulse_collector.models import AIEvent, CollectionRun, DigestIssue, DigestRun
+from techpulse_collector.models import Delivery, Checkpoint, AIEvent, CollectionRun, DigestIssue, DigestRun
 from techpulse_collector.storage import init_db, make_engine, make_session_factory, run_lock
 
 DAY = date(2026, 12, 1)
@@ -124,7 +124,7 @@ def test_retry_idempotence_and_manual_resend(db, initial_errors):
             assert lock is not None
         mail.append(message)
         if len(mail) <= initial_errors:
-            raise smtplib.SMTPDataError(554, b"mock")
+            raise smtplib.SMTPDataError(451, b"mock")
     kwargs = dict(clock=lambda: NOW, sleep=sleeps.append, sender=sender,
                   transport=httpx.MockTransport(transport))
     assert run_digest(settings, **kwargs) == int(initial_errors == 2)
@@ -407,6 +407,12 @@ def test_no_network_leaves_hourly_state_alone(db):
         assert session.scalar(select(func.count()).select_from(CollectionRun)) == 0
 
 
+def admin(settings, *args):
+    from techpulse_collector.__main__ import build_parser
+    from techpulse_collector.digest.admin import manage
+    return manage(settings, build_parser().parse_args(args))
+
+
 def test_crashed_pending_recovers_saved_edition(db):
     settings, factory = db
     send = Mock(side_effect=KeyboardInterrupt)
@@ -423,12 +429,17 @@ def test_crashed_pending_recovers_saved_edition(db):
     def no_refetch(request):
         pytest.fail(f"attempted to refetch {request.url}")
     kwargs["transport"] = httpx.MockTransport(no_refetch)
-    assert run_digest(settings, **kwargs) == 0
+    assert run_digest(settings, **kwargs) == 1
+    assert send.call_count == 1
+    with factory() as session:
+        assert session.scalar(select(Delivery.status)) == "unknown"
+    assert admin(settings, "deliveries", "resolve", DAY.isoformat(), settings.digest_to, "failed") == 0
+    assert run_digest(settings, resend=DAY.isoformat(), **kwargs) == 0
     with factory() as session:
         issue = session.scalar(select(DigestIssue))
         assert issue.status == "sent" and issue.attempts == 2
         assert issue.body_html == original
-        assert list(session.scalars(select(DigestRun.status).order_by(DigestRun.id))) == ["interrupted", "success"]
+        assert list(session.scalars(select(DigestRun.status).order_by(DigestRun.id))) == ["interrupted", "failed", "success"]
 
 
 def test_cc_header_from_env(db):
@@ -607,7 +618,7 @@ def test_similar_titles_for_different_variants_and_uncertain_events_are_kept(db)
         assert len(list(session.scalars(select(AIEvent).where(AIEvent.title == "Gemini launch")))) == 2
 
 
-@pytest.mark.parametrize("failure", [smtplib.SMTPDataError(554, b"mock"), KeyboardInterrupt()])
+@pytest.mark.parametrize("failure", [smtplib.SMTPDataError(451, b"mock"), KeyboardInterrupt()])
 def test_failed_or_pending_issue_is_not_a_baseline_and_can_retry(db, failure):
     article = ("https://blog.google/live", "Introducing Gemini 4 Live", "", START)
     sender = Mock(side_effect=failure)
@@ -619,13 +630,14 @@ def test_failed_or_pending_issue_is_not_a_baseline_and_can_retry(db, failure):
     before, [event] = edition(db, "2026-12-01")
     assert before.status in {"failed", "pending"} and before.sent_at is None
 
-    # A pending saved issue is retried before the next day's edition is assembled.
-    # Keep that retry failing through both attempts so the new issue has no sent baseline.
-    sender.side_effect = [smtplib.SMTPDataError(554, b"mock")] * 2 + [None] if before.status == "pending" else None
+    # Unknown SMTP results are quarantined. The next issue can still be sent.
+    sender.side_effect = None
     assert publish(db, 1, (*article[:3], STOP), sender=sender) == int(before.status == "pending")
     repeated, [new_event] = edition(db, "2026-12-02")
     assert repeated.status == "sent" and repeated.sent_at is not None
     assert new_event.source_url == event.source_url
+    if before.status == "pending":
+        assert admin(db[0], "deliveries", "resolve", DAY.isoformat(), db[0].digest_to, "failed") == 0
     assert publish(db, 1, resend="2026-12-01") == 0
     retried, [same_event] = edition(db, "2026-12-01")
     assert retried.status == "sent" and retried.body_text == before.body_text and same_event.id == event.id
@@ -636,7 +648,7 @@ def test_failed_or_pending_issue_is_not_a_baseline_and_can_retry(db, failure):
 def test_smtp_cc_acceptance_does_not_mark_refused_primary_sent(db):
     settings, _ = db
     settings.digest_cc = "cc@example.com"
-    with patch("techpulse_collector.digest.runner.smtplib.SMTP_SSL") as smtp:
+    with patch("techpulse_collector.digest.delivery.smtplib.SMTP_SSL") as smtp:
         smtp.return_value.send_message.return_value = {settings.digest_to: (550, b"mock")}
         assert publish(db, 0, ("https://blog.google/live", "Introducing Gemini 4 Live", "", START),
                        sender=smtp_send) == 1
@@ -713,3 +725,119 @@ def test_digest_rss_backoff_and_diagnostics(db, caplog, recover):
         issue = session.scalar(select(DigestIssue))
         for reason in ("TLS 握手失败", "响应超时", "内容解析失败", "HTTP 502"):
             assert (reason in issue.body_html) == (not recover)
+
+
+def test_private_subscribers_partial_retry_and_target(db):
+    settings, factory = db
+    settings.digest_cc = "cc@example.com,old@example.com"
+    for action, addr in [("remove", "old"), ("add", "private"), ("add", "PRIVATE")]:
+        assert admin(settings, "subscriptions", action, addr + "@example.com") == 0
+    assert admin(settings, "subscriptions", "remove", settings.digest_to) == 2
+    assert admin(settings, "subscriptions", "add", "bad@example.org,extra") == 2
+    kwargs = dict(clock=lambda: NOW, sleep=lambda _: None, transport=httpx.MockTransport(transport))
+    with patch("techpulse_collector.digest.delivery.smtplib.SMTP_SSL") as smtp:
+        deliver = smtp.return_value.send_message
+        deliver.side_effect = [{"cc@example.com": (451, b"temporary")}, {}, {}]
+        assert run_digest(settings, **kwargs) == 0
+        assert [c.kwargs["to_addrs"] for c in deliver.call_args_list] == [
+            [settings.digest_to, "cc@example.com"], ["cc@example.com"], ["private@example.com"]]
+        assert "Cc" not in deliver.call_args.args[0]
+        assert settings.digest_to not in str(deliver.call_args.args[0])
+    with factory() as session:
+        assert dict(session.execute(select(Delivery.address, Delivery.attempts)).all()) == {
+            settings.digest_to: 1, "cc@example.com": 2, "private@example.com": 1}
+        body = session.scalar(select(DigestIssue.body_text))
+    assert admin(settings, "subscriptions", "remove", "private@example.com") == 0
+    assert admin(settings, "subscriptions", "add", "new@example.com") == 0
+    send = Mock()
+    kwargs.update(resend=DAY.isoformat(), sender=send)
+    assert run_digest(settings, target="private@example.com", **kwargs) == 1
+    assert run_digest(settings, target="new@example.com", **kwargs) == 0
+    assert run_digest(settings, target="new@example.com", **kwargs) == 0
+    send.assert_called_once()
+    msg = send.call_args.args[1]
+    assert msg["To"] == "new@example.com" and "Cc" not in msg
+    assert msg.get_body(preferencelist=("plain",)).get_content().strip() == body.strip()
+
+
+def test_permanent_cc_rejection_preserves_owner_and_retries_only_cc(db):
+    settings, factory = db
+    settings.digest_cc = "cc@example.com"
+    send = Mock(side_effect=[{"cc@example.com": (550, b"permanent")}, {}])
+    kwargs = dict(clock=lambda: NOW, sleep=lambda _: None, transport=httpx.MockTransport(transport), sender=send)
+    assert run_digest(settings, **kwargs) == 1
+    send.assert_called_once()
+    with factory() as session:
+        assert session.scalar(select(DigestIssue.status)) == "sent"
+        assert session.scalar(select(Delivery.status).filter_by(role="cc")) == "failed"
+    assert run_digest(settings, resend=DAY.isoformat(), **kwargs) == 0
+    assert send.call_count == 2 and send.call_args.args[1]["To"] == "cc@example.com"
+
+
+def test_interrupted_analysis_reuses_inputs(db):
+    settings, factory = db
+    settings.llm_api_key = "mock"
+    calls = []
+    def analysis(item, llm):
+        calls.append(item.url)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return None, None, "industry_news", None, "ok"
+    kwargs = dict(clock=lambda: NOW, sleep=lambda _: None, transport=httpx.MockTransport(transport), sender=Mock())
+    with patch("techpulse_collector.digest.runner.extract", side_effect=analysis):
+        with pytest.raises(KeyboardInterrupt):
+            run_digest(settings, **kwargs)
+        with factory() as session:
+            assert session.scalar(select(func.count()).select_from(Checkpoint)) > 5
+            assert not session.scalar(select(DigestIssue))
+        kwargs["transport"] = httpx.MockTransport(lambda request: pytest.fail(str(request.url)))
+        assert run_digest(settings, **kwargs) == 0
+    assert calls.count(calls[0]) == 1
+    with factory() as session:
+        assert not session.scalar(select(Checkpoint))
+        notes = json.loads(session.scalar(select(DigestRun.notes).order_by(DigestRun.id.desc())))
+        assert notes["analysis_reused"] == 1
+        assert notes["source_metrics"]["openai-news"]["status"] == "cached"
+
+
+def test_collect_only_refetches_failed_source_without_publishing(db):
+    settings, factory = db
+    send = Mock()
+    def failing(request):
+        if request.url.host == "openai.com":
+            raise httpx.ConnectError("mock")
+        return transport(request)
+    kwargs = dict(clock=lambda: NOW, sleep=lambda _: None, sender=send)
+    settings.smtp_password = ""
+    assert run_digest(settings, collect_only=True, transport=httpx.MockTransport(failing), **kwargs) == 1
+    with factory() as session:
+        assert session.scalar(select(Checkpoint)) and not session.scalar(select(DigestIssue))
+    def recover(request):
+        if request.url.host != "openai.com":
+            pytest.fail(str(request.url))
+        return transport(request)
+    assert run_digest(settings, collect_only=True, transport=httpx.MockTransport(recover), **kwargs) == 0
+    send.assert_not_called()
+    settings.smtp_password = "mock"
+    assert run_digest(settings, transport=httpx.MockTransport(lambda req: pytest.fail(str(req.url))), **kwargs) == 0
+    send.assert_called_once()
+    with factory() as session:
+        assert session.scalar(select(DigestIssue.event_count)) == 2
+
+
+def test_crash_after_event_commit_replays_without_duplicates(db):
+    settings, factory = db
+    kwargs = dict(clock=lambda: NOW, sleep=lambda _: None, sender=Mock(),
+                  transport=httpx.MockTransport(transport))
+    with patch("techpulse_collector.digest.runner.render", side_effect=KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            run_digest(settings, **kwargs)
+    with factory() as session:
+        count = session.scalar(select(func.count()).select_from(AIEvent))
+        assert count > 0 and not session.scalar(select(DigestIssue))
+    kwargs["transport"] = httpx.MockTransport(lambda req: pytest.fail(str(req.url)))
+    assert run_digest(settings, **kwargs) == 0
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(AIEvent)
+                              .where(AIEvent.dedup_key.like("article:%"))) == count
+        assert session.scalar(select(DigestIssue.event_count)) == 2

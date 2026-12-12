@@ -320,6 +320,7 @@ def _process_details(ctx: Ctx) -> None:
         ctx.notes["hn_details"] = "本轮无到期 item"
         return
 
+    session.commit()
     items, errors = ctx.hn.fetch_items(
         target_ids, concurrency=ctx.settings.hn_concurrency
     )
@@ -631,6 +632,8 @@ def _github_phase(ctx: Ctx) -> None:
             budget_deferred = deferred_rest
             ctx.notes["github_budget"] = f"预算耗尽，延后 {deferred_rest} 项"
             break
+        # Release writes from previous failures before waiting on GitHub.
+        session.commit()
         result = client.get_repo(target.key)
         ctx.run.github_requests = client.requests_used
         if result.outcome == "ok":
@@ -802,6 +805,7 @@ def run_once(
                     _discover(ctx)
                     _process_details(ctx)
                     _github_phase(ctx)
+                    session.commit()
                     _translate_phase(ctx)
                     _finalize(ctx)
                     return 0 if ctx.run.status != "failed" else 1

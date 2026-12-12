@@ -1,28 +1,25 @@
 """Build immutable editions and send them with persisted delivery state."""
 
-from contextlib import contextmanager
 from datetime import date, datetime, timedelta
-from email.message import EmailMessage
-from email.utils import format_datetime
-from hashlib import sha256
 from html import escape
 import json
 import re
-import smtplib
-import ssl
 import time
 
 from filelock import FileLock, Timeout
 import httpx
 from sqlalchemy import func, select, true, update
 
-from ..models import AIEvent, DigestIssue, DigestRun, HnStory
-from ..storage import make_engine, make_session_factory, run_lock, schema_ready
+from ..models import AIEvent, Delivery, DigestIssue, DigestRun, HnStory
+from ..storage import make_engine, make_session_factory, schema_ready
 from ..translator import LLMClient
 from .events import SECTIONS, SHANGHAI, article_version, edition_label, extract, public_text, window
 from .revisions import prepare_edition, stored_version
 from .selection import event_body, select_for_edition
 from .sources import Sources
+from .checkpoints import Checkpoints
+from .delivery import ADDRESS, cc_recipients, deliver, error_label, mail_message, send, snapshot
+from .transactions import writing
 
 EDITION_SECTIONS = {**SECTIONS, "agent_delivery": "Agent 落地"}
 SOURCE_NAMES = {
@@ -44,20 +41,6 @@ SOURCE_NAMES = {
     "openai/codex": "Codex 官方更新日志",
     "antigravity": "Antigravity 官方更新日志",
 }
-
-
-@contextmanager
-def writing(path, factory):
-    deadline = time.monotonic() + 1600
-    while True:
-        with run_lock(path) as lock:
-            if lock is not None:
-                with factory.begin() as session:
-                    yield session
-                return
-        if time.monotonic() >= deadline:
-            raise TimeoutError("等待采集器释放数据库锁超时")
-        time.sleep(1)
 
 
 def source_warning(sources: Sources) -> str:
@@ -144,82 +127,6 @@ def model_facts(item) -> str | None:
     return " · ".join(facts) or None
 
 
-ADDRESS = re.compile(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+")
-
-
-def cc_recipients(primary: str, value: str) -> list[str]:
-    """Unique Cc addresses in configured order. The To recipient is never repeated."""
-    found: list[str] = []
-    for addr in re.split(r"[,;，；]", value):
-        addr = addr.strip()
-        if addr and addr != primary and addr not in found:
-            found.append(addr)
-    return found
-
-
-def mail_message(settings, issue, now):
-    message = EmailMessage()
-    message["From"] = settings.smtp_user
-    message["To"] = issue.recipient
-    cc = cc_recipients(issue.recipient, settings.digest_cc)
-    if cc:
-        message["Cc"] = ", ".join(cc)
-    message["Subject"] = "TechPulse AI 日报 · " + edition_label(date.fromisoformat(issue.issue_date))
-    message["Date"] = format_datetime(datetime.fromtimestamp(now, SHANGHAI))
-    fingerprint = sha256(f"{issue.recipient}:{issue.issue_date}".encode()).hexdigest()[:24]
-    message["Message-ID"] = f"<techpulse-{fingerprint}@{settings.smtp_user.rsplit('@', 1)[-1]}>"
-    message.set_content(issue.body_text)
-    message.add_alternative(issue.body_html, subtype="html")
-    return message
-
-
-def send(settings, message):
-    smtp = smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=30,
-                           context=ssl.create_default_context())
-    try:
-        smtp.login(settings.smtp_user, settings.smtp_password)
-        refused = smtp.send_message(message)
-        if message["To"] in refused:
-            raise smtplib.SMTPRecipientsRefused(refused)
-        # DATA already succeeded. A failed QUIT must not trigger a resend.
-        try:
-            smtp.quit()
-        except (OSError, smtplib.SMTPException):
-            pass
-    finally:
-        smtp.close()
-
-
-def error_label(exc):
-    code = getattr(exc, "smtp_code", None)
-    return f"{type(exc).__name__} ({code})" if isinstance(code, int) else type(exc).__name__
-
-
-def deliver(settings, factory, issue_id, run_id, clock, sleep, sender) -> bool:
-    for attempt in range(2):
-        with writing(settings.db_path, factory) as session:
-            issue = session.get(DigestIssue, issue_id)
-            issue.status, issue.run_id, issue.error = "pending", run_id, None
-            issue.attempts += 1
-            message = mail_message(settings, issue, clock())
-        try:
-            sender(settings, message)
-        except (OSError, smtplib.SMTPException) as exc:
-            with writing(settings.db_path, factory) as session:
-                issue = session.get(DigestIssue, issue_id)
-                issue.error = error_label(exc)
-                issue.status = "pending" if attempt == 0 else "failed"
-            if attempt == 0:
-                sleep(60)
-                continue
-            return False
-        with writing(settings.db_path, factory) as session:
-            issue = session.get(DigestIssue, issue_id)
-            issue.status, issue.sent_at, issue.error = "sent", int(clock()), None
-        return True
-    return False
-
-
 def sent_events(session, recipient: str) -> list[AIEvent]:
     ids = func.json_each(DigestIssue.event_ids).table_valued("value")
     return list(session.scalars(
@@ -234,11 +141,35 @@ def event_copy(event: AIEvent) -> AIEvent:
     return AIEvent(**{column.key: getattr(event, column.key) for column in AIEvent.__table__.columns})
 
 
-def assemble(settings, factory, issue_date, run_id, clock, sleep, client) -> int | None:
+def collect_inputs(settings, factory, issue_date, run_id, clock, sleep, client):
     start, stop = window(issue_date)
     sources = Sources(client, settings, clock, sleep, start, stop)
+    checkpoints = Checkpoints(factory, issue_date, run_id)
+    sources.checkpoints = checkpoints
     with factory() as session:
         sources.collect(session)
+    notes = {"issue_date": issue_date.isoformat(), "source_metrics": sources.metrics,
+             "source_requests": sources.requests, "sources_failed": sources.failed, "sources_skipped": sources.skipped,
+             "source_http_status": sources.http_errors, "source_candidate_counts": sources.candidate_counts,
+             "hf_requests": sources.hf_requests, "duplicates": 0}
+    notes["source_failure_stages"] = {k: v for k, v in sources.failure_stages.items() if k in sources.failed}
+    if sources.deepmind_failures:
+        notes["deepmind_connection_failures"] = sources.deepmind_failures
+    network_ok = sources.ok - int("local:hn_story" not in sources.failed)
+    with writing(factory) as session:
+        run = session.get(DigestRun, run_id)
+        run.sources_ok, run.sources_failed = sources.ok, len(sources.failed)
+        run.github_requests, run.notes = sources.github_requests, json.dumps(notes)
+    return sources, checkpoints, notes, network_ok
+
+
+def assemble(settings, factory, issue_date, run_id, clock, sleep, client) -> int | None:
+    inputs = collect_inputs(settings, factory, issue_date, run_id, clock, sleep, client)
+    sources, checkpoints, notes, network_ok = inputs
+    if network_ok == 0:
+        return None
+    start, stop = sources.start, sources.stop
+    with factory() as session:
         versions = set(session.scalars(select(AIEvent.dedup_key).where(AIEvent.dedup_key.like("article:%"))))
         old_urls = {item.url for item in sources.candidates
                     if item.published_at is not None and item.published_at < start}
@@ -248,19 +179,6 @@ def assemble(settings, factory, issue_date, run_id, clock, sleep, client) -> int
                 AIEvent.source_url.in_(old_urls), ~AIEvent.dedup_key.like("edition:%"),
             )):
                 old_versions.setdefault(event.source_url, set()).add(stored_version(event))
-    notes = {"source_requests": sources.requests, "sources_failed": sources.failed, "sources_skipped": sources.skipped,
-             "source_http_status": sources.http_errors, "source_candidate_counts": sources.candidate_counts,
-             "hf_requests": sources.hf_requests, "duplicates": 0}
-    notes["source_failure_stages"] = {k: v for k, v in sources.failure_stages.items() if k in sources.failed}
-    if sources.deepmind_failures:
-        notes["deepmind_connection_failures"] = sources.deepmind_failures
-    network_ok = sources.ok - int("local:hn_story" not in sources.failed)
-    if network_ok == 0:
-        with writing(settings.db_path, factory) as session:
-            run = session.get(DigestRun, run_id)
-            run.sources_ok, run.sources_failed = sources.ok, len(sources.failed)
-            run.github_requests, run.notes = sources.github_requests, json.dumps(notes)
-        return None
 
     candidates = sorted(sources.candidates, key=lambda item: item.first_seen_at)
     llm = LLMClient(settings.llm_api_key, settings.llm_base_url, settings.llm_model) if settings.llm_api_key else None
@@ -288,8 +206,16 @@ def assemble(settings, factory, issue_date, run_id, clock, sleep, client) -> int
                 continue
             versions.add(key)
             client_for_item = llm if calls < settings.digest_llm_budget else None
-            calls += int(client_for_item is not None)
-            vendor, model, kind, summary, llm_status = extract(item, client_for_item)
+            cache_key = f"analysis:{settings.llm_model}:{key}"
+            analysis = checkpoints.get(cache_key)
+            if analysis is None:
+                calls += int(client_for_item is not None)
+                analysis = extract(item, client_for_item)
+                if client_for_item and analysis[-1] != "failed":
+                    checkpoints.save(cache_key, analysis)
+            else:
+                notes["analysis_reused"] = notes.get("analysis_reused", 0) + 1
+            vendor, model, kind, summary, llm_status = analysis
             failures += int(llm_status == "failed")
             records.append(AIEvent(source_id=item.source, source_url=item.url, title=title,
                                    vendor=vendor, model_name=model, event_type=kind,
@@ -301,10 +227,17 @@ def assemble(settings, factory, issue_date, run_id, clock, sleep, client) -> int
                                                         "edition_stamp": stamp}, ensure_ascii=False)))
     finally:
         if llm:
+            tokens = getattr(llm, "total_tokens", None)
+            notes["tokens"] = tokens if isinstance(tokens, int) else None
             llm.close()
 
-    with writing(settings.db_path, factory) as session:
+    # Events are idempotent inputs. Finish this write before reading history and ranking.
+    with writing(factory) as session:
         session.add_all(records)
+        run = session.get(DigestRun, run_id)
+        run.events_new, run.llm_calls, run.llm_failed = len(records), calls, failures
+        run.notes = json.dumps(notes)
+    with factory() as session:
         stamp = func.coalesce(func.json_extract(AIEvent.raw_json, "$.edition_stamp"),
                               AIEvent.published_at, AIEvent.first_seen_at)
         events = list(session.scalars(select(AIEvent).where(stamp >= start, stamp < stop)
@@ -321,6 +254,11 @@ def assemble(settings, factory, issue_date, run_id, clock, sleep, client) -> int
                                                lambda event: event_body(event, hn_bodies))
         events = select_for_edition(candidates, hn_bodies)
         notes["previously_sent_duplicates"] = repeated
+        notes["edition_selected"] = len(events)
+        body_html, body_text = render(issue_date, events, source_warning(sources))
+
+    # The digest mutex keeps editions stable while the hourly collector continues.
+    with writing(factory) as session:
         for position, event in enumerate(events):
             original = originals[event.id]
             if (event.event_type, event.summary_zh, event.raw_json) == (
@@ -331,8 +269,6 @@ def assemble(settings, factory, issue_date, run_id, clock, sleep, client) -> int
             event.id = None
             session.add(event)
         session.flush()
-        notes["edition_selected"] = len(events)
-        body_html, body_text = render(issue_date, events, source_warning(sources))
         issue = DigestIssue(issue_date=issue_date.isoformat(), recipient=settings.digest_to,
                             status="pending", body_html=body_html, body_text=body_text,
                             event_count=len(events), event_ids=json.dumps([event.id for event in events]),
@@ -341,12 +277,13 @@ def assemble(settings, factory, issue_date, run_id, clock, sleep, client) -> int
         run = session.get(DigestRun, run_id)
         run.sources_ok, run.sources_failed = sources.ok, len(sources.failed)
         run.github_requests, run.notes = sources.github_requests, json.dumps(notes)
-        run.events_new, run.llm_calls, run.llm_failed = len(records), calls, failures
         session.flush()
+        snapshot(session, settings, issue)
+        checkpoints.clear(session)
         return issue.id
 
 
-def run_digest(settings, *, resend=None, clock=time.time, sleep=time.sleep,
+def run_digest(settings, *, resend=None, target=None, collect_only=False, clock=time.time, sleep=time.sleep,
                sender=send, transport=None) -> int:
     try:
         issue_date = date.fromisoformat(resend) if resend is not None else (
@@ -357,8 +294,14 @@ def run_digest(settings, *, resend=None, clock=time.time, sleep=time.sleep,
     except ValueError:
         print("补发日期须为 YYYY-MM-DD")
         return 2
-    if not settings.smtp_password or not all(re.fullmatch(ADDRESS, addr) for addr in (
-            settings.smtp_user, settings.digest_to, *cc_recipients(settings.digest_to, settings.digest_cc))):
+    if target is not None and (not resend or not ADDRESS.fullmatch(target)):
+        print("--target 需要有效邮箱和 --resend 日期")
+        return 2
+    if collect_only and resend:
+        print("--collect-only 不能与 --resend 一起使用")
+        return 2
+    addresses = [settings.smtp_user, settings.digest_to, *cc_recipients(settings.digest_to, settings.digest_cc)]
+    if not collect_only and (not settings.smtp_password or not all(ADDRESS.fullmatch(a) for a in addresses)):
         print("请配置有效的日报发件邮箱、SMTP 授权码和收件邮箱（抄送邮箱须为邮箱地址，多个用逗号分隔）")
         return 2
 
@@ -373,7 +316,7 @@ def run_digest(settings, *, resend=None, clock=time.time, sleep=time.sleep,
                     print("数据库尚未迁移至当前版本，请先运行 init-db")
                     return 2
                 factory = make_session_factory(engine)
-                return execute(settings, factory, issue_date, resend is not None, clock, sleep, sender, transport)
+                return execute(settings, factory, issue_date, resend is not None, clock, sleep, sender, transport, target, collect_only)
             finally:
                 engine.dispose()
     except Timeout:
@@ -381,12 +324,12 @@ def run_digest(settings, *, resend=None, clock=time.time, sleep=time.sleep,
         return 1
 
 
-def execute(settings, factory, issue_date, manual, clock, sleep, sender, transport):
+def execute(settings, factory, issue_date, manual, clock, sleep, sender, transport, target, collect_only):
     day = issue_date.isoformat()
-    with writing(settings.db_path, factory) as session:
+    with writing(factory) as session:
         session.execute(update(DigestRun).where(DigestRun.status == "running")
                         .values(status="interrupted", finished_at=int(clock())))
-        run = DigestRun(status="running", started_at=int(clock()))
+        run = DigestRun(status="running", started_at=int(clock()), notes=json.dumps({"issue_date": day}))
         session.add(run)
         session.flush()
         run_id = run.id
@@ -395,22 +338,33 @@ def execute(settings, factory, issue_date, manual, clock, sleep, sender, transpo
         ))
         pending = list(session.scalars(select(DigestIssue.id).where(
             DigestIssue.recipient == settings.digest_to, DigestIssue.issue_date <= day,
-            DigestIssue.status == "pending",
-        ).order_by(DigestIssue.issue_date))) if not manual else []
-        if manual and current and current.status != "sent":
+            (DigestIssue.status == "pending") | DigestIssue.id.in_(
+                select(Delivery.issue_id).where(Delivery.status.in_(("pending", "sending")))),
+        ).order_by(DigestIssue.issue_date))) if not manual and not collect_only else []
+        if manual and current:
             pending.append(current.id)
         has_current = current is not None
         current_status = current.status if current else None
 
-    status, code, extra = "success", 0, {}
+    def dispatch(issue_id):
+        return deliver(settings, factory, issue_id, run_id, clock, sleep, sender,
+                       manual=manual, target=target.lower() if target else None)
+
+    status, code, extra = "success", 0, {"issue_date": day}
     try:
         for issue_id in pending:
-            if not deliver(settings, factory, issue_id, run_id, clock, sleep, sender):
+            if not dispatch(issue_id):
                 status, code = "failed", 1
         if not manual and not has_current:
             with httpx.Client(transport=transport, follow_redirects=True, timeout=12) as client:
-                issue_id = assemble(settings, factory, issue_date, run_id, clock, sleep, client)
-            if issue_id is None or not deliver(settings, factory, issue_id, run_id, clock, sleep, sender):
+                if collect_only:
+                    sources, _, _, network_ok = collect_inputs(settings, factory, issue_date, run_id, clock, sleep, client)
+                    extra["stage"] = "collect"
+                    if not network_ok or sources.failed:
+                        status, code = "failed", 1
+                else:
+                    issue_id = assemble(settings, factory, issue_date, run_id, clock, sleep, client)
+            if not collect_only and (issue_id is None or not dispatch(issue_id)):
                 status, code = "failed", 1
         elif not pending:
             if manual and not has_current:
@@ -424,7 +378,7 @@ def execute(settings, factory, issue_date, manual, clock, sleep, sender, transpo
     except Exception as exc:
         status, code = "failed", 1
         extra["error"] = error_label(exc)
-    with writing(settings.db_path, factory) as session:
+    with writing(factory) as session:
         run = session.get(DigestRun, run_id)
         run.notes = json.dumps({**json.loads(run.notes), **extra}, ensure_ascii=False)
         if status == "success" and (run.sources_failed or run.llm_failed):
