@@ -2,14 +2,16 @@
 
 from datetime import datetime
 from email.utils import parsedate_to_datetime
+import hashlib
 import logging
 import re
 import socket
+import time
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
 from bs4 import BeautifulSoup
-from httpx import ConnectError, HTTPStatusError, RemoteProtocolError, TimeoutException
+from httpx import ConnectError, HTTPStatusError, ReadError, RemoteProtocolError, Timeout, TimeoutException
 from sqlalchemy import select
 
 from ..models import HnStory
@@ -20,7 +22,7 @@ logger = logging.getLogger(__name__)
 RSS = (
     ("openai-news", "https://openai.com/news/rss.xml", "openai"),
     ("deepmind", "https://deepmind.google/blog/rss.xml", "google"),
-    ("google-ai", "https://blog.google/technology/ai/rss/", "google"),
+    ("google-ai", "https://blog.google/innovation-and-ai/technology/ai/rss/", "google"),
     ("github-changelog", "https://github.blog/changelog/feed/", "github"),
     ("leiphone-ai", "https://www.leiphone.com/feed/categoryRss/name/ai", None),
     ("geekpark", "https://www.geekpark.net/rss", None),
@@ -108,6 +110,50 @@ def hn_url_key(url: str) -> tuple[str, str, str]:
     return parts.netloc.lower(), parts.path or "/", parts.query
 
 
+# Delays before each retry. Unlisted feeds are requested once.
+RSS_BACKOFF = {"deepmind": (2,), "google-ai": (2, 5), "hnrss": (5,),
+               "geekpark": (2, 5), "leiphone-ai": (2,)}
+
+
+class RequestTrace:
+    """HTTPX emits headers.complete after the whole header, an upper bound on TTFB."""
+
+    def __init__(self, host):
+        self.started = self.phase_start = time.monotonic()
+        self.stage = "connection"
+        self.data = {"host": host, "target_ip": None}
+
+    def __call__(self, event, info):
+        now = time.monotonic()
+        action, _, state = event.rpartition(".")
+        action = action.rsplit(".", 1)[-1]
+        phase = {"connect_tcp": "tcp", "start_tls": "tls", "receive_response_headers": "headers",
+                 "receive_response_body": "download"}.get(action)
+        if not phase:
+            return
+        if state == "started":
+            self.stage = phase
+            self.phase_start = now
+            if phase == "tcp":
+                self.data.update(host=info["host"], target_ip=None)
+        elif state in ("complete", "failed"):
+            self.data[phase + "_ms"] = round((now - self.phase_start) * 1000)
+            if state == "complete":
+                self.stage = "http"
+                if phase == "tcp":
+                    self.peer(info["return_value"])
+                elif phase == "headers":
+                    self.data["time_to_headers_ms"] = round((now - self.started) * 1000)
+
+    def peer(self, stream):
+        try:
+            address = stream.get_extra_info("server_addr") if stream else None
+            if address:
+                self.data["target_ip"] = address[0]
+        except OSError:
+            pass
+
+
 class Sources:
     def __init__(self, client, settings, clock, sleep, start: int, stop: int):
         self.client = client
@@ -120,6 +166,9 @@ class Sources:
         self.ok = 0
         self.failed: dict[str, str] = {}
         self.http_errors: dict[str, int] = {}
+        self.current_source = None
+        self.requests = []
+        self.failure_stages = {}
         self.deepmind_failures: list[dict] = []
         self.candidate_counts: dict[str, int] = {}
         self.skipped: dict[str, str] = {}
@@ -128,10 +177,35 @@ class Sources:
         self.hf_throttled = False
         self.hf_details: dict[str, dict] = {}
 
-    def get(self, url: str, **kwargs):
-        response = self.client.get(url, **kwargs)
-        response.raise_for_status()
-        return response
+    def get(self, url, *, attempt=1, **kwargs):
+        trace = RequestTrace(urlsplit(url).hostname)
+        data = trace.data
+        data.update(source=self.current_source or data["host"], attempt=attempt)
+        try:
+            response = self.client.get(url, extensions={"trace": trace}, **kwargs)
+            trace.peer(response.extensions.get("network_stream"))
+            data["status"] = response.status_code
+            trace.stage = "http"
+            response.raise_for_status()
+            return response
+        except Exception as exc:
+            data.update(stage=trace.stage, error=type(exc).__name__)
+            self.failure_stages[data["source"]] = trace.stage
+            if data["source"] == "deepmind" and isinstance(exc, (ConnectError, TimeoutException, RemoteProtocolError)):
+                details = {key: data[key] for key in ("attempt", "stage", "host", "target_ip", "error")}
+                if trace.stage == "tcp" and not data["target_ip"]:
+                    try:
+                        details["dns_addresses"] = sorted({
+                            address[4][0] for address in socket.getaddrinfo(data["host"], 443, type=socket.SOCK_STREAM)
+                        })
+                    except OSError:
+                        details["dns_addresses"] = []
+                self.deepmind_failures.append(details)
+            raise
+        finally:
+            data["total_ms"] = round((time.monotonic() - trace.started) * 1000)
+            self.requests.append(data)
+            logger.log(logging.WARNING if "error" in data else logging.INFO, "Digest HTTP %s", data)
 
     def record_failure(self, name: str, exc: Exception) -> None:
         self.failed[name] = type(exc).__name__
@@ -139,11 +213,14 @@ class Sources:
             self.http_errors[name] = exc.response.status_code
 
     def fetch(self, name, load):
+        self.current_source = name
         try:
             batch = load()
         except Exception as exc:
             self.record_failure(name, exc)
             return
+        finally:
+            self.current_source = None
         seen = int(self.clock())
         for item in batch:
             item.first_seen_at = item.first_seen_at or seen
@@ -152,62 +229,34 @@ class Sources:
         self.ok += 1
 
     def rss(self, source: str, url: str, vendor: str | None) -> list[Candidate]:
-        if source == "deepmind":
-            response = self.deepmind(url)
-        elif source == "hnrss":
+        delays = RSS_BACKOFF.get(source, ())
+        options = {}
+        if source == "geekpark":
+            options["timeout"] = Timeout(12, read=30)
+        if source in {"deepmind", "google-ai"}:
+            options["headers"] = {"Connection": "close"}
+        for attempt in range(1, len(delays) + 2):
             try:
-                response = self.get(url)
-            except (ConnectError, TimeoutException, HTTPStatusError) as exc:
-                if isinstance(exc, HTTPStatusError) and exc.response.status_code not in (502, 503, 504):
+                response = self.get(url, attempt=attempt, **options)
+            except HTTPStatusError as exc:
+                if source == "deepmind" or exc.response.status_code not in (502, 503, 504) or attempt > len(delays):
                     raise
-                self.sleep(1)
-                response = self.get(url)
-        else:
-            response = self.get(url)
-        return parse_feed(response.content, source, url, vendor)
-
-    def deepmind(self, url):
-        for attempt in (1, 2):
-            target = urlsplit(url).hostname
-            peer = None
-            stage = "connection"
-
-            def trace(event, info):
-                nonlocal target, peer, stage
-                if event == "connection.connect_tcp.started":
-                    target = info["host"]
-                    peer = None
-                    stage = "tcp"
-                elif event == "connection.connect_tcp.complete":
-                    stage = "http"
-                    try:
-                        address = info["return_value"].get_extra_info("server_addr")
-                    except OSError:
-                        address = None
-                    if address:
-                        peer = address[0]
-                elif event == "connection.start_tls.started":
-                    stage = "tls"
-                elif event == "connection.start_tls.complete":
-                    stage = "http"
-
-            try:
-                return self.get(url, headers={"Connection": "close"}, extensions={"trace": trace})
-            except (ConnectError, TimeoutException, RemoteProtocolError) as exc:
-                details = {"attempt": attempt, "stage": stage, "host": target,
-                           "target_ip": peer, "error": type(exc).__name__}
-                if stage == "tcp" and peer is None:
-                    try:
-                        details["dns_addresses"] = sorted({
-                            address[4][0] for address in socket.getaddrinfo(target, 443, type=socket.SOCK_STREAM)
-                        })
-                    except OSError:
-                        details["dns_addresses"] = []
-                self.deepmind_failures.append(details)
-                logger.warning("DeepMind RSS connection failure: %s", details)
-                if attempt == 2:
+            except (ConnectError, TimeoutException, RemoteProtocolError, ReadError):
+                if attempt > len(delays):
                     raise
-                self.sleep(2)
+            else:
+                try:
+                    return parse_feed(response.content, source, url, vendor)
+                except (ET.ParseError, ValueError) as exc:
+                    self.failure_stages[source] = "parse"
+                    self.requests[-1].update(stage="parse", error=type(exc).__name__)
+                    logger.warning("Digest RSS source=%s attempt=%d stage=parse error=%s position=%s "
+                                   "type=%s bytes=%d sha256=%s", source, attempt, type(exc).__name__,
+                                   getattr(exc, "position", None), response.headers.get("content-type", "")[:80],
+                                   len(response.content), hashlib.sha256(response.content).hexdigest())
+                    if source != "leiphone-ai" or attempt > len(delays):
+                        raise
+            self.sleep(delays[attempt - 1])
 
     def hn_algolia(self) -> list[Candidate]:
         # The hourly collector's candidates retain priority over the supplemental matches.
@@ -392,6 +441,7 @@ class Sources:
                 if self.hf_requests >= HF_REQUEST_BUDGET or self.hf_throttled:
                     break
                 try:
+                    self.current_source = "hf-detail:" + identifier
                     detail = self.hf_get("/api/models/" + quote(identifier, safe="/"))
                     self.hf_details[identifier] = {
                         "parameters": (detail.get("safetensors") or {}).get("total"),
@@ -402,6 +452,8 @@ class Sources:
                     self.hf_details[identifier] = {}
                 else:
                     self.ok += 1
+                finally:
+                    self.current_source = None
             facts = self.hf_details[identifier]
             item.raw = {**item.raw, "hf_details": facts}
 

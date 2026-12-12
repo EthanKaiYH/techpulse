@@ -69,6 +69,12 @@ def source_warning(sources: Sources) -> str:
         reason = f"HTTP {code}" if code is not None else "读取失败"
         if code == 429:
             reason = "请求受限，HTTP 429"
+        elif sources.failure_stages.get(source) == "tls":
+            reason = "TLS 握手超时" if error.endswith("Timeout") else "TLS 握手失败"
+        elif sources.failure_stages.get(source) == "parse" or error in {"ParseError", "JSONDecodeError"}:
+            reason = "内容解析失败"
+        elif error == "ConnectError":
+            reason = "连接失败"
         elif error == "ConnectTimeout":
             reason = "连接超时"
         elif error == "ReadTimeout":
@@ -242,9 +248,10 @@ def assemble(settings, factory, issue_date, run_id, clock, sleep, client) -> int
                 AIEvent.source_url.in_(old_urls), ~AIEvent.dedup_key.like("edition:%"),
             )):
                 old_versions.setdefault(event.source_url, set()).add(stored_version(event))
-    notes = {"sources_failed": sources.failed, "sources_skipped": sources.skipped,
+    notes = {"source_requests": sources.requests, "sources_failed": sources.failed, "sources_skipped": sources.skipped,
              "source_http_status": sources.http_errors, "source_candidate_counts": sources.candidate_counts,
              "hf_requests": sources.hf_requests, "duplicates": 0}
+    notes["source_failure_stages"] = {k: v for k, v in sources.failure_stages.items() if k in sources.failed}
     if sources.deepmind_failures:
         notes["deepmind_connection_failures"] = sources.deepmind_failures
     network_ok = sources.ok - int("local:hn_story" not in sources.failed)

@@ -243,7 +243,7 @@ def test_hn_rss_retries_connection_timeout_once(db, recovers):
     sender = Mock()
     assert run_digest(settings, clock=lambda: NOW, sleep=delays.append, sender=sender,
                       transport=httpx.MockTransport(source_response)) == 0
-    assert len(attempts) == 2 and delays.count(1) == 1
+    assert len(attempts) == 2 and delays.count(5) == 1
     sender.assert_called_once()
     with factory() as session:
         run = session.scalar(select(DigestRun))
@@ -661,3 +661,55 @@ def test_unsent_preview_does_not_hide_candidate_in_later_assembly(db):
         issue, [event] = edition(db, day.isoformat())
         assert issue.status == "pending" and issue.attempts == 0 and issue.sent_at is None
         assert event.source_url == article[0]
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_digest_rss_backoff_and_diagnostics(db, caplog, recover):
+    settings, factory = db
+    attempts = {}
+    delays = []
+
+    def handler(request):
+        host = request.url.host
+        attempts[host] = count = attempts.get(host, 0) + 1
+        trace = request.extensions["trace"]
+        if host == "blog.google":
+            assert request.url.path == "/innovation-and-ai/technology/ai/rss/"
+            if not recover or count < 3:
+                trace("connection.start_tls.started", {})
+                trace("connection.start_tls.failed", {})
+                raise httpx.ConnectError("TLS", request=request)
+        if host == "www.geekpark.net":
+            assert request.extensions["timeout"]["read"] == 30
+            assert request.extensions["timeout"]["connect"] == 12
+            if not recover or count < 3:
+                trace("http11.receive_response_body.started", {})
+                trace("http11.receive_response_body.failed", {})
+                raise httpx.ReadTimeout("slow", request=request)
+        if host == "www.leiphone.com" and (count == 1 or not recover):
+            return httpx.Response(200, text="<rss>private-body")
+        if host == "hnrss.org" and (count == 1 or not recover):
+            return httpx.Response(502)
+        if host == "hn.algolia.com":
+            return httpx.Response(200, json={"hits": [], "nbPages": 0})
+        return transport(request)
+
+    assert run_digest(settings, clock=lambda: NOW, sleep=delays.append, sender=Mock(),
+                      transport=httpx.MockTransport(handler)) == 0
+    assert attempts["blog.google"] == attempts["www.geekpark.net"] == 3
+    assert attempts["hnrss.org"] == attempts["www.leiphone.com"] == 2
+    assert delays[:6] == [2, 5, 2, 2, 5, 5]
+    assert ("hn.algolia.com" in attempts) == (not recover)
+    with factory() as session:
+        run = session.scalar(select(DigestRun))
+        notes = json.loads(run.notes)
+        assert "private-body" not in caplog.text + run.notes
+        assert "sha256=" in caplog.text
+        calls = [r for r in notes["source_requests"] if r["source"] == "geekpark"]
+        assert [r["attempt"] for r in calls] == [1, 2, 3]
+        assert calls[0]["stage"] == "download" and "download_ms" in calls[0]
+        assert notes["source_failure_stages"] == ({} if recover else {
+            "geekpark": "download", "google-ai": "tls", "leiphone-ai": "parse", "hnrss": "http"})
+        issue = session.scalar(select(DigestIssue))
+        for reason in ("TLS 握手失败", "响应超时", "内容解析失败", "HTTP 502"):
+            assert (reason in issue.body_html) == (not recover)
