@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 
 from techpulse_collector.config import Settings
 from techpulse_collector.digest.events import Candidate, article_version, extract, relevant, window
-from techpulse_collector.digest.runner import assemble, mail_message, run_digest, send as smtp_send
+from techpulse_collector.digest.runner import assemble, mail_message, render, run_digest, send as smtp_send
 from techpulse_collector.digest.sources import Sources, parse_feed
 from techpulse_collector.models import Delivery, Checkpoint, AIEvent, CollectionRun, DigestIssue, DigestRun
 from techpulse_collector.storage import init_db, make_engine, make_session_factory, run_lock
@@ -322,6 +322,26 @@ def test_stable_official_changelogs_and_non_text_models_in_edition(db):
     assert {e.title for e in events if e.event_type == "tool_update"} == {
         "Codex CLI · rust-v1.2.0", "Antigravity App · v2.3.0",
     }
+
+
+@pytest.mark.parametrize(("kinds", "expected"), [
+    (["tool_update", "tool_update"], "今日没有新模型发布，也没有行业新闻，本期只有工具更新。"),
+    (["industry_news"], "今日没有新模型发布。"),
+    (["execution_model"], "今日没有行业新闻。"),
+    (["model_release", "industry_news"], ""),
+    (["tool_update", "model_data"], "今日没有新模型发布，也没有行业新闻。"),
+    (["tool_update", "agent_delivery"], "今日没有新模型发布，也没有行业新闻。"),
+    ([], "今日没有新模型发布，也没有行业新闻。"),
+])
+def test_edition_note_for_missing_sections(kinds, expected):
+    events = [AIEvent(event_type=kind, title="Example", source_url="https://example.org", source_id="test")
+              for kind in kinds]
+    for body in render(DAY, events, "部分来源未能完整获取"):
+        assert "部分来源未能完整获取" in body
+        assert body.count("今日没有") == int(bool(expected))
+        assert expected in body
+        assert ("只有工具更新" in body) == ("只有工具更新" in expected)
+        assert body.count("Example") == len(events)
 
 
 def test_execution_models_use_the_four_official_publishers_and_own_section(db):

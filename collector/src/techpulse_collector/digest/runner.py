@@ -72,6 +72,21 @@ def source_warning(sources: Sources) -> str:
     return warning
 
 
+def edition_note(events: list[AIEvent]) -> str:
+    kinds = {event.event_type for event in events}
+    no_models = kinds.isdisjoint({"model_release", "execution_model"})
+    no_news = "industry_news" not in kinds
+    if no_models and no_news:
+        if kinds == {"tool_update"}:
+            return "今日没有新模型发布，也没有行业新闻，本期只有工具更新。"
+        return "今日没有新模型发布，也没有行业新闻。"
+    if no_models:
+        return "今日没有新模型发布。"
+    if no_news:
+        return "今日没有行业新闻。"
+    return ""
+
+
 def render(issue_date: date, events: list[AIEvent], warning: str = "") -> tuple[str, str]:
     title = "TechPulse AI 日报 · " + edition_label(issue_date)
     html = [f'<main style="max-width:640px;margin:auto;color:#193337;font-family:sans-serif">'
@@ -80,10 +95,12 @@ def render(issue_date: date, events: list[AIEvent], warning: str = "") -> tuple[
     if warning:
         html.append(f"<p>{escape(warning)}</p>")
         plain.extend(["", warning])
+    note = edition_note(events)
     if not events:
-        empty = "本期已获取的来源中没有符合条件的条目。" if warning else "本期没有符合条件的条目。"
-        html.append(f"<p>{empty}</p>")
-        plain.append(empty)
+        note += "本期已获取的来源中没有符合条件的条目。" if warning else "本期没有符合条件的条目。"
+    if note:
+        html.append(f'<p style="color:#476466">{note}</p>')
+        plain.extend(["", note])
     for kind, section in EDITION_SECTIONS.items():
         matching = [event for event in events if event.event_type == kind]
         if not matching:
